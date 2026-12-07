@@ -128,6 +128,23 @@ Trengo's sidebar app, where each new draft replaces the last - so a sidebar
 draft answers everything the customer wrote since the team last replied. Any
 failure and the worker posts the draft as a note instead.
 
+### A10. `GET {base}/config/{agent}` - catalogues and local time
+
+Besides the prompt, tools and rules, an agent's config carries:
+
+- `timezone` / `timezone_label` (`Asia/Beirut` / "Lebanon", `Asia/Dubai` /
+  "UAE"): every conversation's metadata states "Now (UAE time): Thursday ..."
+  in it (`agent.local_now(config)`), and the local-time system rule names it.
+- `platform`: `trengo` (deployed to Trengo inboxes) or `engage` (works inside
+  the CRM's Engage: journeys call `POST /engage/turn`).
+- `catalogues`: each `{id, name, refresh_minutes, source_type, ...}` with
+  either `feed_url` (+ `item_element`) for `xml_feed`, or `store_url` for
+  `woocommerce` - a store connected in Engage, read through its public Store
+  API (`/wp-json/wc/store/v1/products`), so no key ever reaches the runtime.
+  A store is read in the background (`catalogue.sync_in_background`, lock file
+  per catalogue); `POST /admin/catalogue/{id}/sync` answers 202 for one.
+  Prices are never requested and money in text is masked.
+
 ### Handover (not a CRM endpoint)
 
 `escalate_to_human` re-assigns the Trengo ticket being answered to the

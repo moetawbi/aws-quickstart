@@ -76,7 +76,7 @@ import agent_config
 import agent_context
 import deployments
 import trengo
-from agent import CallCenterAgent, agent_for, channel_kind, local_now
+from agent import CallCenterAgent, agent_for, channel_kind, local_now, local_time_label
 
 POLL_SECONDS = float(os.environ.get("TRENGO_POLL_SECONDS", "20"))
 TICKET_STATUS = os.environ.get("TRENGO_TICKET_STATUS", "OPEN")
@@ -188,14 +188,15 @@ class TrengoWorker:
             return {**deployment, "mode": MODE_ASSIST}
         return deployment
 
-    def _ticket_context(self, summary: dict, history: list[dict], assist: bool = False) -> str:
+    def _ticket_context(self, summary: dict, history: list[dict], assist: bool = False,
+                        config: dict | None = None) -> str:
         """First user turn for a new agent session on this ticket: channel
         metadata plus a replay of any conversation that predates this worker."""
         # The channel's name carries its number, so the agent knows which
         # line the customer is already writing on.
         channel = " - ".join(filter(None, [summary["channel_type"], summary["channel_name"]])) or "messaging"
         lines = [
-            f"[Ticket metadata - not written by the customer] Now (Lebanon time): {local_now()}. "
+            f"[Ticket metadata - not written by the customer] Now ({local_time_label(config)}): {local_now(config)}. "
             f"Channel: Trengo {channel} (written conversation - reply in the customer's language, "
             "no greetings on every message, keep it brief).",
         ]
@@ -404,7 +405,7 @@ class TrengoWorker:
             # advisors may have written anything, and that is what it must see.
             agent = self.agent_factory(deployment.get("agent"), read_only=True, handover_rehearsal=True,
                                        channel=channel_kind(summary["channel_type"]))
-            user_turn = (f"{self._ticket_context(summary, history, assist=True)}\n\n"
+            user_turn = (f"{self._ticket_context(summary, history, assist=True, config=getattr(agent, 'config', None))}\n\n"
                          f"{new_heading}\n{new}")
             if since:
                 user_turn += ("\n\nSince then:\n" + "\n".join(since)
@@ -550,7 +551,7 @@ class TrengoWorker:
             if agent is None:
                 agent = self.agent_factory(slug, channel=channel_kind(summary["channel_type"]))
                 self.agents[ticket_id] = agent
-                context = self._ticket_context(summary, spoken[:-1])
+                context = self._ticket_context(summary, spoken[:-1], config=getattr(agent, "config", None))
                 user_turn = f"{context}\n\nNew message from the customer:\n{trengo.message_text(latest)}"
             else:
                 user_turn = trengo.message_text(latest)

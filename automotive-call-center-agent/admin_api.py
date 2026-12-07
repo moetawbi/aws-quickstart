@@ -375,11 +375,18 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         # POST /admin/catalogue/{id}/sync - fetch now and keep the snapshot.
+        # A store takes minutes: it is read in the background (202).
         if len(parts) == 2 and parts[1] == "sync":
-            snapshot = catalogue.sync({
-                "id": parts[0], "name": payload.get("name"), "feed_url": url,
+            config = {
+                "id": parts[0], "name": payload.get("name"), "source_type": payload.get("source_type"),
+                "feed_url": url, "store_url": str(payload.get("store_url") or "").strip(),
                 "item_element": item_element, "refresh_minutes": payload.get("refresh_minutes"),
-            })
+            }
+            if catalogue.is_store(config):
+                started = catalogue.sync_in_background(config)
+                self._send_json(202, {**catalogue.stats(parts[0]), "syncing": True, "started": started})
+                return
+            snapshot = catalogue.sync(config)
             status = 200 if not snapshot.get("last_error") else 422
             self._send_json(status, {**catalogue.stats(parts[0]), "error": snapshot.get("last_error")})
             return

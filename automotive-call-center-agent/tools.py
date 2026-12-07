@@ -400,7 +400,7 @@ def quote_insurance(
 @beta_tool
 def search_catalogue(query: str = "", brand: str = "", model: str = "", min_year: int = 0) -> str:
     """Search the products and vehicles this agent has been given a catalogue
-    of (configured on the agent in the CRM - for example a stock XML feed).
+    of (configured on the agent in the CRM - a stock XML feed or a web shop).
 
     Use it for "do you have a ...?", "what Ford pickups do you have?",
     "anything from 2020 or newer?". Recommend from what it returns and share
@@ -418,7 +418,7 @@ def search_catalogue(query: str = "", brand: str = "", model: str = "", min_year
         min_year: Optional earliest model year, e.g. 2020. 0 means no limit.
     """
     config = agent_context.get_agent_config() or {}
-    catalogues = [c for c in (config.get("catalogues") or []) if c.get("feed_url")]
+    catalogues = [c for c in (config.get("catalogues") or []) if catalogue.source_of(c)]
     if not catalogues:
         return _json({"results": [], "note": "No catalogue is configured for this agent. "
                                              "Offer to have the sales team help instead."})

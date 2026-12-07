@@ -80,14 +80,23 @@ CHANNEL_MESSAGING = "messaging"
 LOCAL_TIMEZONE = os.environ.get("AGENT_TIMEZONE", "Asia/Beirut")
 
 
-def local_now() -> str:
-    """'Thursday 2026-10-29, 17:40' in local time. Stated in every
-    conversation's metadata so the agent never derives a weekday itself."""
+def local_now(config: dict | None = None) -> str:
+    """'Thursday 2026-10-29, 17:40' in the agent's local time (its CRM config's
+    `timezone`, else AGENT_TIMEZONE). Stated in every conversation's metadata
+    so the agent never derives a weekday itself."""
     try:
-        now = datetime.now(ZoneInfo(LOCAL_TIMEZONE))
-    except ZoneInfoNotFoundError:
+        now = datetime.now(ZoneInfo(str((config or {}).get("timezone") or LOCAL_TIMEZONE)))
+    except (ZoneInfoNotFoundError, ValueError):
         now = datetime.now()
     return now.strftime("%A %Y-%m-%d, %H:%M")
+
+
+def local_time_label(config: dict | None = None) -> str:
+    """How the metadata names that time: 'Lebanon time', 'UAE time'."""
+    label = str((config or {}).get("timezone_label") or "").strip()
+    if not label:
+        label = "Lebanon" if str((config or {}).get("timezone") or LOCAL_TIMEZONE) == "Asia/Beirut" else "local"
+    return f"{label} time"
 
 
 def channel_kind(channel_type: str | None) -> str:

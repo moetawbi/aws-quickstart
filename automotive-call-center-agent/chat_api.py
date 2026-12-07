@@ -68,7 +68,8 @@ import anthropic
 
 import agent_config
 import agent_context
-from agent import CHANNEL_EMAIL, CHANNEL_MESSAGING, PERSONA_CUSTOMER, PERSONA_INTERNAL, PERSONAS, CallCenterAgent, local_now
+from agent import (CHANNEL_EMAIL, CHANNEL_MESSAGING, PERSONA_CUSTOMER, PERSONA_INTERNAL, PERSONAS, CallCenterAgent,
+                   local_now, local_time_label)
 
 BIND = os.environ.get("CHAT_API_BIND", "127.0.0.1")
 PORT = int(os.environ.get("CHAT_API_PORT", "8082"))
@@ -169,16 +170,17 @@ STORE = SessionStore()
 
 
 def opening_context(persona: str, read_only: bool, context: dict,
-                    handover_rehearsal: bool = False) -> str:
+                    handover_rehearsal: bool = False, config: dict | None = None) -> str:
     """First user turn of a session: channel metadata, injected here rather
     than in the system prompt so the cached prefix stays byte-stable."""
-    now = local_now()
+    now = local_now(config)
+    when = local_time_label(config)
 
     if persona == PERSONA_INTERNAL:
         who = str(context.get("user_name") or "a staff member")
         role = str(context.get("user_role") or "")
         lines = [
-            f"[Chat metadata - not written by the person] Now (Lebanon time): {now}. "
+            f"[Chat metadata - not written by the person] Now ({when}): {now}. "
             f"Channel: CRM internal chat (written, staff-facing). You are talking to {who}"
             + (f", role: {role}" if role else "")
             + ", already authenticated by the CRM.",
@@ -193,7 +195,7 @@ def opening_context(persona: str, read_only: bool, context: dict,
     # agent knows which line the customer is already writing on.
     channel = " ".join(str(context.get("channel") or "").split())[:120] or "web chat"
     lines = [
-        f"[Chat metadata - not written by the caller] Now (Lebanon time): {now}. "
+        f"[Chat metadata - not written by the caller] Now ({when}): {now}. "
         f"Channel: {channel} (written conversation - reply in the customer's language, "
         "no greeting on every message, keep it brief).",
     ]
@@ -243,7 +245,7 @@ def engage_turn(payload: dict, agent_factory=CallCenterAgent) -> dict:
     channel_label = " - ".join(filter(None, [str(payload.get("channel") or "").strip(), " ".join(str(payload.get("channel_name") or "").split())[:120]])) or "messaging"
     customer = payload.get("customer") if isinstance(payload.get("customer"), dict) else {}
     lines = [
-        f"[Conversation metadata - not written by the customer] Now (Lebanon time): {local_now()}. "
+        f"[Conversation metadata - not written by the customer] Now ({local_time_label(config)}): {local_now(config)}. "
         f"Channel: {channel_label} (written conversation - reply in the customer's language, "
         "no greeting on every message, keep it brief). You are answering on your own: what you write is sent to the customer as it is.",
     ]
@@ -409,7 +411,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                 trengo_dry_run=True,
             ):
                 if is_new:
-                    session.agent.send(opening_context(persona, read_only, context, rehearsal))
+                    session.agent.send(opening_context(persona, read_only, context, rehearsal,
+                                                       getattr(session.agent, "config", None)))
                 before = len(session.agent.messages)
                 reply = session.agent.send(message)
                 tools_used = self._tools_used(session.agent.messages[before:])

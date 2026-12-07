@@ -1,12 +1,19 @@
 """Product / vehicle catalogues, configured per agent in the CRM.
 
-Modelled on Dessa's Catalogues: an admin adds a source to an agent - today an
-XML feed URL (Google Shopping, Channable, ChannelEngine, a dealer stock feed) -
-and the agent can search what is in it. The CRM holds only that
+Modelled on Dessa's Catalogues: an admin adds a source to an agent - an XML
+feed URL (Google Shopping, Channable, ChannelEngine, a dealer stock feed) or a
+WooCommerce store connected in the CRM (``source_type: woocommerce`` with its
+``store_url``: read through the store's public Store API, so no key travels
+here) - and the agent can search what is in it. The CRM holds only that
 configuration; the items themselves never pass through the CRM database. This
-runtime fetches the feed, maps its fields, and keeps a snapshot on disk under
+runtime fetches the source, maps its fields, and keeps a snapshot on disk under
 ``catalogues/`` so the chat API, the Trengo worker and the admin API (separate
-processes) all see the same copy, and a feed outage keeps the last good one.
+processes) all see the same copy, and an outage keeps the last good one.
+
+A store is read a page at a time (13,000 products = about 130 requests, a few
+minutes), so it is never refreshed inside a customer's turn: a stale store is
+refreshed by a background thread while searches use the last copy, and a lock
+file keeps the three processes from reading the same store at once.
 
 Two rules are enforced here, at ingest, so no later code path can break them:
 
@@ -21,6 +28,7 @@ Two rules are enforced here, at ingest, so no later code path can break them:
 
 from __future__ import annotations
 
+import html
 import ipaddress
 import json
 import os
@@ -42,6 +50,15 @@ MAX_ITEMS = int(os.environ.get("CATALOGUE_MAX_ITEMS", "20000"))
 FETCH_TIMEOUT = float(os.environ.get("CATALOGUE_FETCH_TIMEOUT", "20"))
 RETRY_AFTER_FAILURE = float(os.environ.get("CATALOGUE_RETRY_AFTER_SECONDS", "300"))
 MAX_REDIRECTS = 3
+STORE_PAGE_SIZE = 100
+STORE_PAGE_PAUSE = float(os.environ.get("CATALOGUE_STORE_PAGE_PAUSE", "0.2"))
+# A store sync still "running" after this long died with its process.
+STORE_LOCK_STALE_SECONDS = 1800
+SOURCE_XML_FEED = "xml_feed"
+SOURCE_WOOCOMMERCE = "woocommerce"
+# What a store product is read with: never its prices.
+STORE_FIELDS = ("id,name,sku,type,permalink,short_description,description,categories,brands,"
+                "attributes,is_in_stock,is_on_backorder,stock_availability")
 
 # Field names carrying money. Matched on the tag's local name, lower-cased.
 PRICE_MARKERS = (
@@ -112,11 +129,17 @@ def _check_url(url: str) -> None:
 def fetch_feed(url: str) -> bytes:
     """Download a feed, refusing private hosts on every hop and anything
     larger than MAX_FEED_BYTES."""
+    return _download(url)[0]
+
+
+def _download(url: str, params: dict | None = None) -> tuple[bytes, dict]:
+    """GET a public URL: (body, headers). Private hosts are refused on every
+    redirect hop, and anything larger than MAX_FEED_BYTES."""
     current = url.strip()
     for _ in range(MAX_REDIRECTS + 1):
         _check_url(current)
         try:
-            response = requests.get(current, timeout=FETCH_TIMEOUT, stream=True, allow_redirects=False,
+            response = requests.get(current, params=params, timeout=FETCH_TIMEOUT, stream=True, allow_redirects=False,
                                     headers={"User-Agent": "ANB-AI-Agent-Catalogue/1.0"})
         except requests.RequestException as exc:
             raise CatalogueError(f"Could not download the feed ({exc.__class__.__name__}).") from exc
@@ -126,7 +149,8 @@ def fetch_feed(url: str) -> bytes:
             response.close()
             if not location:
                 raise CatalogueError("The feed redirected without saying where.")
-            current = urljoin(current, location)
+            current = urljoin(response.url or current, location)
+            params = None  # the redirect target carries the query
             continue
 
         if not response.ok:
@@ -139,9 +163,102 @@ def fetch_feed(url: str) -> bytes:
             if len(body) > MAX_FEED_BYTES:
                 response.close()
                 raise CatalogueError(f"The feed is larger than {MAX_FEED_BYTES // (1024 * 1024)} MB.")
-        return bytes(body)
+        return bytes(body), dict(response.headers)
 
     raise CatalogueError("The feed redirected too many times.")
+
+
+# -- WooCommerce stores ----------------------------------------------------------
+
+_TAGS = re.compile(r"<[^>]+>")
+
+
+def _text(value) -> str:
+    """Plain, single-spaced text from WooCommerce's HTML strings."""
+    return re.sub(r"\s+", " ", html.unescape(_TAGS.sub(" ", str(value or "")))).strip()
+
+
+def _woo_item(product: dict) -> dict | None:
+    """One store product as a catalogue item: what it is, its options and
+    whether it is in stock - never a price."""
+    title = _text(product.get("name"))
+    if not title:
+        return None
+
+    brands = [_text(b.get("name")) for b in product.get("brands") or [] if isinstance(b, dict)]
+    attributes: dict[str, str] = {}
+    for attribute in product.get("attributes") or []:
+        name = _text(attribute.get("name"))
+        terms = ", ".join(_text(t.get("name")) for t in attribute.get("terms") or [] if isinstance(t, dict))
+        if not name or not terms or is_price_field(name):
+            continue
+        if name.lower() == "brand" and not brands:
+            brands = [terms]
+        elif name.lower() != "brand" and len(attributes) < 20:
+            attributes[name.lower()] = terms[:200]
+    categories = ", ".join(_text(c.get("name")) for c in product.get("categories") or [] if isinstance(c, dict))
+    if categories:
+        attributes["category"] = categories[:200]
+
+    stock = _text((product.get("stock_availability") or {}).get("text"))
+    if not stock:
+        stock = "In stock" if product.get("is_in_stock") else (
+            "Available on backorder" if product.get("is_on_backorder") else "Out of stock")
+    attributes["availability"] = stock
+
+    description = _text(product.get("short_description")) or _text(product.get("description"))
+    item = {
+        "id": _text(product.get("sku")) or str(product.get("id")),
+        "title": mask_money(title),
+        "url": str(product.get("permalink") or ""),
+        "attributes": attributes,
+    }
+    if brands:
+        item["brand"] = brands[0]
+    year = re.search(r"\b(19|20)\d{2}\b", attributes.get("model year", ""))
+    if year:
+        item["year"] = year.group()  # what search_catalogue's min_year filters on
+    if description:
+        item["description"] = mask_money(description)[:600]
+    return item
+
+
+def fetch_woocommerce(store_url: str) -> dict:
+    """Every published product of a WooCommerce store, through its public
+    Store API (/wp-json/wc/store/v1/products), price-free."""
+    base = store_url.strip().rstrip("/")
+    if not base.startswith("https://"):
+        raise CatalogueError("A store address must start with https://.")
+    endpoint = base + "/wp-json/wc/store/v1/products"
+
+    items: list[dict] = []
+    page, pages = 1, 1
+    while page <= pages and len(items) < MAX_ITEMS:
+        body, headers = _download(endpoint, {"per_page": STORE_PAGE_SIZE, "page": page, "_fields": STORE_FIELDS})
+        try:
+            products = json.loads(body)
+        except ValueError as exc:
+            raise CatalogueError("The store did not answer with its product list - is it a WooCommerce site?") from exc
+        if not isinstance(products, list):
+            raise CatalogueError("The store's product list (Store API) is not available.")
+        if page == 1:
+            pages = max(1, int({k.lower(): v for k, v in headers.items()}.get("x-wp-totalpages") or 1))
+        if not products:
+            break
+        items.extend(item for item in map(_woo_item, (p for p in products if isinstance(p, dict))) if item)
+        page += 1
+        if page <= pages:
+            time.sleep(STORE_PAGE_PAUSE)  # one page at a time, gently
+
+    if not items:
+        raise CatalogueError("The store has no published products.")
+
+    return {
+        "item_tag": "product",
+        "items": items[:MAX_ITEMS],
+        "fields": ["title", "brand", "category", "availability", "description", "url"],
+        "dropped_price_fields": ["prices"],
+    }
 
 
 # -- parsing -----------------------------------------------------------------
@@ -251,14 +368,70 @@ def _snapshot_path(catalogue_id: str | int) -> Path:
     return catalogues_dir() / f"catalogue-{cleaned}.json"
 
 
+_cache: dict[str, tuple[float, dict]] = {}
+
+
 def read_snapshot(catalogue_id: str | int) -> dict | None:
+    """The snapshot on disk, parsed once per change (a store's is megabytes)."""
     path = _snapshot_path(catalogue_id)
-    if not path.is_file():
-        return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    cached = _cache.get(str(path))
+    if cached and cached[0] == mtime:
+        return cached[1]
+    try:
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    _cache[str(path)] = (mtime, snapshot)
+    return snapshot
+
+
+def source_of(catalogue: dict) -> str:
+    """Where a catalogue reads from: its store's address or its feed URL."""
+    return str(catalogue.get("store_url") or catalogue.get("feed_url") or "").strip()
+
+
+def is_store(catalogue: dict) -> bool:
+    return catalogue.get("source_type") == SOURCE_WOOCOMMERCE
+
+
+def _lock_path(catalogue_id: str | int) -> Path:
+    return _snapshot_path(catalogue_id).with_suffix(".lock")
+
+
+def syncing(catalogue_id: str | int) -> bool:
+    """Is some process reading this catalogue's source right now?"""
+    try:
+        return time.time() - _lock_path(catalogue_id).stat().st_mtime < STORE_LOCK_STALE_SECONDS
+    except OSError:
+        return False
+
+
+def sync_in_background(catalogue: dict) -> bool:
+    """Read a catalogue in a background thread; False when another process
+    (or thread) is already reading it."""
+    lock = _lock_path(catalogue.get("id"))
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    if syncing(catalogue.get("id")):
+        return False
+    try:
+        lock.unlink(missing_ok=True)  # a stale lock from a process that died
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except OSError:
+        return False
+
+    def run() -> None:
+        try:
+            sync(catalogue)
+        finally:
+            lock.unlink(missing_ok=True)
+
+    threading.Thread(target=run, name=f"catalogue-{catalogue.get('id')}", daemon=True).start()
+    return True
 
 
 def _write_snapshot(catalogue_id: str | int, snapshot: dict) -> None:
@@ -282,12 +455,13 @@ def sync(catalogue: dict) -> dict:
     kept and the error recorded, so a feed outage never empties the agent's
     catalogue."""
     catalogue_id = catalogue.get("id")
-    url = str(catalogue.get("feed_url") or "")
+    url = source_of(catalogue)
     now = datetime.now(timezone.utc).isoformat()
     previous = read_snapshot(catalogue_id) or {}
 
     try:
-        parsed = parse_feed(fetch_feed(url), catalogue.get("item_element"))
+        parsed = (fetch_woocommerce(url) if is_store(catalogue)
+                  else parse_feed(fetch_feed(url), catalogue.get("item_element")))
     except CatalogueError as exc:
         snapshot = {**previous, "id": catalogue_id, "name": catalogue.get("name"), "feed_url": url,
                     "last_attempt_at": now, "last_error": str(exc), "last_attempt_epoch": time.time()}
@@ -320,7 +494,8 @@ def sync(catalogue: dict) -> dict:
 def items_for(catalogue: dict) -> list[dict]:
     """A catalogue's items, refreshing first when the snapshot is older than
     the catalogue's refresh interval (and not retrying a failing feed on every
-    single search)."""
+    single search). A store is refreshed in the background instead: this
+    search gets the last copy, or nothing while the very first read runs."""
     snapshot = read_snapshot(catalogue.get("id"))
     refresh = max(5, int(catalogue.get("refresh_minutes") or 60)) * 60
     now = time.time()
@@ -328,15 +503,20 @@ def items_for(catalogue: dict) -> list[dict]:
     stale = (
         snapshot is None
         or not snapshot.get("items")
-        or snapshot.get("feed_url") != catalogue.get("feed_url")
+        or snapshot.get("feed_url") != source_of(catalogue)
         or now - float(snapshot.get("synced_epoch") or 0) > refresh
     )
     recently_failed = snapshot is not None and snapshot.get("last_error") \
         and now - float(snapshot.get("last_attempt_epoch") or 0) < RETRY_AFTER_FAILURE
 
     if stale and not recently_failed:
-        snapshot = sync(catalogue)
+        if is_store(catalogue):
+            sync_in_background(catalogue)
+        else:
+            snapshot = sync(catalogue)
 
+    if snapshot is not None and snapshot.get("feed_url") != source_of(catalogue):
+        return []  # an old copy of another source
     return (snapshot or {}).get("items") or []
 
 
@@ -344,10 +524,11 @@ def stats(catalogue_id: str | int) -> dict:
     """What the CRM shows: counts and freshness, never the items."""
     snapshot = read_snapshot(catalogue_id)
     if snapshot is None:
-        return {"id": catalogue_id, "synced": False}
+        return {"id": catalogue_id, "synced": False, "syncing": syncing(catalogue_id)}
     return {
         "id": catalogue_id,
         "synced": bool(snapshot.get("items")),
+        "syncing": syncing(catalogue_id),
         "item_count": snapshot.get("item_count", len(snapshot.get("items") or [])),
         "item_tag": snapshot.get("item_tag"),
         "fields": snapshot.get("fields", []),
