@@ -146,6 +146,50 @@ check("a lock left by a process that died does not block the next read",
 other = {**store, "store_url": "https://another.example"}
 check("a snapshot of another store is never served", catalogue.items_for(other) == [])
 
+# -- prices, only for an agent allowed to share them -------------------------------------
+priced = {"id": 9, "name": "KTM 450 SX-F", "short_description": "Only AED 39,900 this month!", "on_sale": True,
+          "prices": {"price": "37900", "regular_price": "39900", "sale_price": "37900", "currency_code": "AED",
+                     "currency_minor_unit": 0, "price_range": None}}
+check("a store item keeps no price unless allowed", "price" not in catalogue._woo_item(priced))
+shown = catalogue._woo_item(priced, include_prices=True)
+check("allowed: the current price with its currency, on sale shown",
+      shown["price"] == "AED 37,900 (on sale, was AED 39,900)")
+check("allowed: money written in the description stays masked (it may be stale)",
+      "39,900 this month" not in shown["description"])
+check("a product with options shows its price range",
+      catalogue._woo_item({"name": "Boots", "prices": {"price": "120", "currency_code": "AED", "currency_minor_unit": 0,
+                                                        "price_range": {"min_amount": "120", "max_amount": "150"}}},
+                          include_prices=True)["price"] == "AED 120 to AED 150")
+check("cents and 'price on request' (0)",
+      catalogue._woo_item({"name": "Oil", "prices": {"price": "1250", "currency_code": "USD", "currency_minor_unit": 2}},
+                          include_prices=True)["price"] == "USD 12.50"
+      and "price" not in catalogue._woo_item({"name": "Bike", "prices": {"price": "0", "currency_code": "AED"}},
+                                             include_prices=True))
+
+requests_made.clear()
+catalogue.fetch_woocommerce("https://shop.example", include_prices=True)
+check("allowed: the store is asked for its prices too", "prices" in requests_made[0]["_fields"])
+
+feed = (b"<rss><channel><item><title>Ranger</title><price>45000 USD</price><sale_price>43000 USD</sale_price>"
+        b"<cost_price>39000 USD</cost_price><margin>12%</margin><monthly_payment>800</monthly_payment></item></channel></rss>")
+plain = catalogue.parse_feed(feed)["items"][0]
+kept = catalogue.parse_feed(feed, include_prices=True)
+check("a feed keeps no price unless allowed", "price" not in plain and "sale_price" not in plain)
+check("allowed: only the feed's price and sale price - never cost, margin or financing",
+      kept["items"][0]["price"] == "45000 USD" and kept["items"][0]["sale_price"] == "43000 USD"
+      and "cost_price" not in json.dumps(kept["items"]) and "margin" not in json.dumps(kept["items"])
+      and "800" not in json.dumps(kept["items"]))
+
+priced_store = {**store, "id": "p1", "include_prices": True}
+catalogue._write_snapshot("p1", {"id": "p1", "feed_url": "https://shop.example", "items": [shown],
+                                 "item_count": 1, "synced_epoch": time.time(), "include_prices": True})
+check("allowed: search results carry the price",
+      catalogue.search([priced_store], query="450")["results"][0]["price"].startswith("AED 37,900"))
+switched_off = {**priced_store, "include_prices": False}
+check("switched off: a copy read with prices never shows them, and is read again",
+      "price" not in catalogue.search([switched_off], query="450")["results"][0]
+      and catalogue.syncing("p1"))
+
 # -- the agent's own clock ----------------------------------------------------------------
 check("an agent's metadata names its own time zone",
       local_time_label({"timezone": "Asia/Dubai", "timezone_label": "UAE"}) == "UAE time"

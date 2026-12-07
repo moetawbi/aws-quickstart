@@ -381,6 +381,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "id": parts[0], "name": payload.get("name"), "source_type": payload.get("source_type"),
                 "feed_url": url, "store_url": str(payload.get("store_url") or "").strip(),
                 "item_element": item_element, "refresh_minutes": payload.get("refresh_minutes"),
+                "include_prices": bool(payload.get("include_prices")),
             }
             if catalogue.is_store(config):
                 started = catalogue.sync_in_background(config)

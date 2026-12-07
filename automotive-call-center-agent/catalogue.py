@@ -17,10 +17,14 @@ file keeps the three processes from reading the same store at once.
 
 Two rules are enforced here, at ingest, so no later code path can break them:
 
-- **No prices.** Price-like fields (price, sale_price, cost, msrp, discount,
-  monthly payment, currency...) are dropped as the feed is parsed, and money
-  amounts written into free text ("Only $18,500!") are masked. The agent hands
-  pricing questions to the sales team.
+- **No prices, unless the agent may share them.** Price-like fields (price,
+  sale_price, cost, msrp, discount, monthly payment, currency...) are dropped
+  as the feed is parsed, and money amounts written into free text ("Only
+  $18,500!") are masked; the agent hands pricing questions to the team. An
+  agent the CRM allows to share prices (`include_prices` on its catalogues)
+  keeps only an item's current selling price - a feed's `price` /
+  `sale_price`, a store's current price, sale and range - never cost, margin
+  or financing fields, and money in free text stays masked (it may be stale).
 - **Only public sources.** A feed URL must be http(s) and must resolve to a
   public address - checked again on every redirect - so a mistyped or hostile
   URL cannot make this server fetch its own admin API or the office network.
@@ -56,9 +60,13 @@ STORE_PAGE_PAUSE = float(os.environ.get("CATALOGUE_STORE_PAGE_PAUSE", "0.2"))
 STORE_LOCK_STALE_SECONDS = 1800
 SOURCE_XML_FEED = "xml_feed"
 SOURCE_WOOCOMMERCE = "woocommerce"
-# What a store product is read with: never its prices.
+# What a store product is read with: never its prices...
 STORE_FIELDS = ("id,name,sku,type,permalink,short_description,description,categories,brands,"
                 "attributes,is_in_stock,is_on_backorder,stock_availability")
+# ...unless the agent may share them.
+STORE_PRICE_FIELDS = ",prices,on_sale"
+# The only feed fields kept when an agent may share prices.
+FEED_PRICE_FIELDS = ("price", "sale_price")
 
 # Field names carrying money. Matched on the tag's local name, lower-cased.
 PRICE_MARKERS = (
@@ -178,9 +186,45 @@ def _text(value) -> str:
     return re.sub(r"\s+", " ", html.unescape(_TAGS.sub(" ", str(value or "")))).strip()
 
 
-def _woo_item(product: dict) -> dict | None:
+def _money(raw, minor_unit, currency: str) -> str | None:
+    """'39900', 0 decimals, 'AED' -> 'AED 39,900'. None for nothing or zero
+    (a store shows 0 for 'price on request')."""
+    try:
+        minor = max(0, int(minor_unit or 0))
+        value = int(str(raw).strip()) / (10 ** minor)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return f"{currency} {value:,.{minor}f}".strip()
+
+
+def _woo_price(product: dict) -> str | None:
+    """A store product's current price as the website shows it: one price,
+    a sale ('AED 59 (on sale, was AED 69)') or a range for a product with
+    options ('AED 120 to AED 150')."""
+    prices = product.get("prices")
+    if not isinstance(prices, dict):
+        return None
+    currency = str(prices.get("currency_code") or "").strip()
+    minor = prices.get("currency_minor_unit")
+    span = prices.get("price_range")
+    if isinstance(span, dict):
+        low = _money(span.get("min_amount"), minor, currency)
+        high = _money(span.get("max_amount"), minor, currency)
+        if low and high and low != high:
+            return f"{low} to {high}"
+    price = _money(prices.get("price"), minor, currency)
+    regular = _money(prices.get("regular_price"), minor, currency)
+    if price and regular and regular != price and product.get("on_sale"):
+        return f"{price} (on sale, was {regular})"
+    return price
+
+
+def _woo_item(product: dict, include_prices: bool = False) -> dict | None:
     """One store product as a catalogue item: what it is, its options and
-    whether it is in stock - never a price."""
+    whether it is in stock - and its current price only for an agent that
+    may share prices."""
     title = _text(product.get("name"))
     if not title:
         return None
@@ -220,12 +264,15 @@ def _woo_item(product: dict) -> dict | None:
         item["year"] = year.group()  # what search_catalogue's min_year filters on
     if description:
         item["description"] = mask_money(description)[:600]
+    if include_prices and (price := _woo_price(product)):
+        item["price"] = price
     return item
 
 
-def fetch_woocommerce(store_url: str) -> dict:
+def fetch_woocommerce(store_url: str, include_prices: bool = False) -> dict:
     """Every published product of a WooCommerce store, through its public
-    Store API (/wp-json/wc/store/v1/products), price-free."""
+    Store API (/wp-json/wc/store/v1/products) - price-free unless the agent
+    may share prices."""
     base = store_url.strip().rstrip("/")
     if not base.startswith("https://"):
         raise CatalogueError("A store address must start with https://.")
@@ -234,7 +281,8 @@ def fetch_woocommerce(store_url: str) -> dict:
     items: list[dict] = []
     page, pages = 1, 1
     while page <= pages and len(items) < MAX_ITEMS:
-        body, headers = _download(endpoint, {"per_page": STORE_PAGE_SIZE, "page": page, "_fields": STORE_FIELDS})
+        fields = STORE_FIELDS + (STORE_PRICE_FIELDS if include_prices else "")
+        body, headers = _download(endpoint, {"per_page": STORE_PAGE_SIZE, "page": page, "_fields": fields})
         try:
             products = json.loads(body)
         except ValueError as exc:
@@ -245,7 +293,7 @@ def fetch_woocommerce(store_url: str) -> dict:
             pages = max(1, int({k.lower(): v for k, v in headers.items()}.get("x-wp-totalpages") or 1))
         if not products:
             break
-        items.extend(item for item in map(_woo_item, (p for p in products if isinstance(p, dict))) if item)
+        items.extend(item for item in (_woo_item(p, include_prices) for p in products if isinstance(p, dict)) if item)
         page += 1
         if page <= pages:
             time.sleep(STORE_PAGE_PAUSE)  # one page at a time, gently
@@ -256,8 +304,8 @@ def fetch_woocommerce(store_url: str) -> dict:
     return {
         "item_tag": "product",
         "items": items[:MAX_ITEMS],
-        "fields": ["title", "brand", "category", "availability", "description", "url"],
-        "dropped_price_fields": ["prices"],
+        "fields": ["title", "brand", "category", "availability", "description", "url"] + (["price"] if include_prices else []),
+        "dropped_price_fields": [] if include_prices else ["prices"],
     }
 
 
@@ -305,8 +353,9 @@ def detect_item_tag(root: ET.Element) -> str | None:
     return counts.most_common(1)[0][0]
 
 
-def parse_feed(data: bytes, item_tag: str | None = None) -> dict:
-    """Items from a feed, price-free, plus what was detected about it."""
+def parse_feed(data: bytes, item_tag: str | None = None, include_prices: bool = False) -> dict:
+    """Items from a feed, price-free (only `price` / `sale_price` kept when
+    the agent may share prices), plus what was detected about it."""
     try:
         root = ET.fromstring(data)
     except ET.ParseError as exc:
@@ -329,6 +378,10 @@ def parse_feed(data: bytes, item_tag: str | None = None) -> dict:
 
         item: dict = {"attributes": {}}
         for name, text in raw.items():
+            if include_prices and name in FEED_PRICE_FIELDS:
+                seen_fields[name] += 1
+                item[name] = text[:100]
+                continue
             if is_price_field(name):
                 dropped.add(name)
                 continue
@@ -459,9 +512,10 @@ def sync(catalogue: dict) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     previous = read_snapshot(catalogue_id) or {}
 
+    prices = bool(catalogue.get("include_prices"))
     try:
-        parsed = (fetch_woocommerce(url) if is_store(catalogue)
-                  else parse_feed(fetch_feed(url), catalogue.get("item_element")))
+        parsed = (fetch_woocommerce(url, prices) if is_store(catalogue)
+                  else parse_feed(fetch_feed(url), catalogue.get("item_element"), prices))
     except CatalogueError as exc:
         snapshot = {**previous, "id": catalogue_id, "name": catalogue.get("name"), "feed_url": url,
                     "last_attempt_at": now, "last_error": str(exc), "last_attempt_epoch": time.time()}
@@ -479,6 +533,7 @@ def sync(catalogue: dict) -> dict:
         "dropped_price_fields": parsed["dropped_price_fields"],
         "items": parsed["items"],
         "item_count": len(parsed["items"]),
+        "include_prices": prices,
         "synced_at": now,
         "synced_epoch": time.time(),
         "last_attempt_at": now,
@@ -504,6 +559,7 @@ def items_for(catalogue: dict) -> list[dict]:
         snapshot is None
         or not snapshot.get("items")
         or snapshot.get("feed_url") != source_of(catalogue)
+        or bool(snapshot.get("include_prices")) != bool(catalogue.get("include_prices"))
         or now - float(snapshot.get("synced_epoch") or 0) > refresh
     )
     recently_failed = snapshot is not None and snapshot.get("last_error") \
@@ -533,6 +589,7 @@ def stats(catalogue_id: str | int) -> dict:
         "item_tag": snapshot.get("item_tag"),
         "fields": snapshot.get("fields", []),
         "dropped_price_fields": snapshot.get("dropped_price_fields", []),
+        "prices_included": bool(snapshot.get("include_prices")),
         "synced_at": snapshot.get("synced_at"),
         "last_attempt_at": snapshot.get("last_attempt_at"),
         "last_error": snapshot.get("last_error"),
@@ -580,7 +637,12 @@ def search(catalogues: list[dict], query: str = "", brand: str = "", model: str 
             score = (2 * len(wanted & strong) + len(wanted & weak)) if wanted else 1.0
             if wanted and score == 0:
                 continue
-            results.append((score, {**item, "catalogue": catalogue.get("name")}))
+            found = {**item, "catalogue": catalogue.get("name")}
+            if not catalogue.get("include_prices"):
+                # A copy read while prices were allowed, served until the re-read.
+                found.pop("price", None)
+                found.pop("sale_price", None)
+            results.append((score, found))
 
     results.sort(key=lambda pair: pair[0], reverse=True)
     return {

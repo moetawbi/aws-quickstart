@@ -406,10 +406,12 @@ def search_catalogue(query: str = "", brand: str = "", model: str = "", min_year
     "anything from 2020 or newer?". Recommend from what it returns and share
     the item's link when there is one.
 
-    It never contains prices, by design. Do not state, estimate or hint at a
-    price for anything you find - say the sales team will confirm the price and
-    availability, and offer to have them follow up. Stock can sell at any time,
-    so never promise a unit is still available.
+    Items carry a `price` only when this agent is allowed to share prices:
+    then quote that price exactly as given, with its currency, as the current
+    website price. An item without a `price` has no price you may give: do not
+    state, estimate or hint at one - say the team will confirm the price and
+    availability, and offer to have them follow up. Stock can sell at any
+    time, so never promise a unit is still available.
 
     Args:
         query: Free-text description of what the customer wants, e.g. "pickup 4x4".

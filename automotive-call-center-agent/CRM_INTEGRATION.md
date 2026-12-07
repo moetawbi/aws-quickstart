@@ -143,7 +143,13 @@ Besides the prompt, tools and rules, an agent's config carries:
   API (`/wp-json/wc/store/v1/products`), so no key ever reaches the runtime.
   A store is read in the background (`catalogue.sync_in_background`, lock file
   per catalogue); `POST /admin/catalogue/{id}/sync` answers 202 for one.
-  Prices are never requested and money in text is masked.
+  Prices are never requested and money in text is masked - unless the
+  catalogue says `include_prices: true` (the agent's `share_prices` in the
+  CRM, also sent as `share_prices` at the top of the config): then a store's
+  current price / sale / range and a feed's `price` / `sale_price` are kept
+  as the item's `price`, and nothing else money-related. A change of that
+  flag makes the snapshot stale (read again); until then a copy with prices
+  is served without them.
 
 ### Handover (not a CRM endpoint)
 
