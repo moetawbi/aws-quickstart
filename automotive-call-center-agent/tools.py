@@ -129,19 +129,22 @@ def escalate_to_human(reason: str, priority: str = "normal", customer_id: str = 
         return _json({"error": "There is no live Trengo conversation to hand over here. Give the "
                                "customer ANB's main number from the knowledge base instead."})
 
+    # In Engage the CRM moves the conversation to its own team after the
+    # turn: no Trengo team needed, and Trengo is never called.
+    engage_team = agent_context.engage_team()
     handover = (agent_context.get_agent_config() or {}).get("handover") or {}
     team_id = handover.get("trengo_team_id")
-    if not team_id:
+    if not team_id and not engage_team:
         return _json({"error": "No handover team is set for this agent in the CRM. Give the customer "
                                "ANB's main number from the knowledge base instead."})
-    team = handover.get("trengo_team_name") or f"team {team_id}"
+    team = engage_team or handover.get("trengo_team_name") or f"team {team_id}"
 
     note = "\n".join(filter(None, [
         f"AI agent handover ({priority})",
         reason.strip(),
         f"CRM customer {customer_id.strip()}" if str(customer_id or "").strip() else "",
     ]))
-    if agent_context.trengo_dry_run():
+    if engage_team or agent_context.trengo_dry_run():
         result = {}
     else:
         result = trengo.TrengoClient().assign_ticket(ticket_id, int(team_id), note)

@@ -95,6 +95,60 @@ check("draft: the CRM card is capped", "- line 11" in agent["prompt"] and "- lin
 result, agent = turn(conversation=conversation, crm=["CRM customer: someone"])
 check("reply: no CRM card (drafts only)", "What the CRM shows" not in agent["prompt"])
 
+# -- handover inside Engage: Engage moves the conversation itself, no Trengo team needed -----
+import json  # noqa: E402
+
+import agent_context  # noqa: E402
+import tools  # noqa: E402
+
+
+class HandingOverAgent(FakeAgent):
+    """Calls escalate_to_human the way the model would, during the turn."""
+
+    def send(self, text, on_progress=None):
+        self.settings["prompt"] = text
+        self.settings["tool_result"] = json.loads(tools.escalate_to_human.func(
+            reason="Wants a test ride on the 390 Adventure R, Saturday morning", priority="normal"))
+        return "A colleague from Sales will confirm your Saturday test ride here shortly."
+
+
+def engage_turn_with(config: dict | None, **payload) -> tuple[dict, dict]:
+    made.clear()
+    original = chat_api.agent_config.fetch_or_none
+    chat_api.agent_config.fetch_or_none = lambda slug: config
+    available = chat_api.agent_config.available
+    chat_api.agent_config.available = lambda: True
+    try:
+        return chat_api.engage_turn(payload, agent_factory=HandingOverAgent), made[-1]
+    finally:
+        chat_api.agent_config.fetch_or_none = original
+        chat_api.agent_config.available = available
+
+
+engage_agent = {"slug": "anb-motorsports", "handover": {}}   # an Engage agent: no Trengo team
+book = [{"from": "customer", "text": "I am Sami, please book the test ride"}]
+result, agent = engage_turn_with(engage_agent, agent="anb-motorsports", channel="chat", team="Motorsports Sales", conversation=book)
+check("handover: an Engage agent without a Trengo team can hand over",
+      agent["tool_result"].get("handed_over") is True and result["handover"]
+      and result["handover"]["team"] == "Motorsports Sales" and "test ride" in result["handover"]["note"])
+
+result, agent = engage_turn_with(engage_agent, agent="anb-motorsports", channel="chat", conversation=book)
+check("handover: without a team name it goes to 'the team'", result["handover"] and result["handover"]["team"] == "the team")
+
+trengo_agent = {"slug": "call-center", "handover": {"trengo_team_id": 423113, "trengo_team_name": "ANB Call Center"}}
+result, agent = engage_turn_with(trengo_agent, agent="call-center", channel="whatsapp", team="Motorsports Sales", conversation=book)
+check("handover: in Engage the Engage team is named, never the Trengo one",
+      result["handover"] and result["handover"]["team"] == "Motorsports Sales")
+
+result, agent = engage_turn_with(engage_agent, agent="anb-motorsports", channel="chat", mode="draft", team="Motorsports Sales",
+                                 conversation=book)
+check("handover: a draft's handover comes back as the suggestion", result["handover"] and result["handover"]["team"] == "Motorsports Sales")
+
+with agent_context.conversation(agent_config=engage_agent, trengo_ticket_id="990000001", trengo_dry_run=True):
+    outside = json.loads(tools.escalate_to_human.func(reason="test"))
+check("handover: a Trengo conversation still needs the agent's Trengo team",
+      "No handover team is set" in outside.get("error", "") and agent_context.handed_over() is None)
+
 try:
     turn(mode="draft", conversation=[{"from": "customer", "text": "  "}])
     check("draft: an empty conversation is refused", False)

@@ -75,6 +75,14 @@ def trengo_dry_run() -> bool:
     return bool(ticket and ticket.get("dry_run"))
 
 
+def engage_team() -> str | None:
+    """In an Engage conversation (POST /engage/turn): the team Engage gives
+    the conversation to when the agent hands over. Engage moves it itself, so
+    a handover needs no Trengo team. None outside Engage."""
+    ticket = _trengo.get()
+    return (ticket or {}).get("engage_team") or None
+
+
 def mark_handed_over(team: str, note: str = "") -> None:
     """Called by escalate_to_human once the ticket is re-assigned."""
     ticket = _trengo.get()
@@ -104,7 +112,8 @@ def set_customer_id(customer_id: str | None) -> None:
 @contextmanager
 def conversation(actor_grant: str | None = None, customer_id: str | None = None,
                  agent_slug: str | None = None, agent_config: dict | None = None,
-                 trengo_ticket_id: str | None = None, trengo_dry_run: bool = False):
+                 trengo_ticket_id: str | None = None, trengo_dry_run: bool = False,
+                 engage_team: str | None = None):
     """Scope one turn's context; always resets, so a failed turn cannot leak
     an actor - or the wrong agent's stores - into the next conversation
     handled by this thread."""
@@ -113,7 +122,8 @@ def conversation(actor_grant: str | None = None, customer_id: str | None = None,
     agent_token = _agent_slug.set(agent_slug or None)
     config_token = _agent_config.set(agent_config or None)
     trengo_token = _trengo.set(
-        {"ticket_id": str(trengo_ticket_id), "dry_run": trengo_dry_run, "handed_over": None, "note": ""}
+        {"ticket_id": str(trengo_ticket_id), "dry_run": trengo_dry_run, "handed_over": None, "note": "",
+         "engage_team": (engage_team or "").strip() or None}
         if trengo_ticket_id else None
     )
     try:

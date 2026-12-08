@@ -244,7 +244,7 @@ def engage_turn(payload: dict, agent_factory=CallCenterAgent) -> dict:
     payload: {"agent": slug, "channel": "whatsapp"|"email"|..., "channel_name": str,
               "customer": {"name": str, "phone": str},
               "conversation": [{"from": "customer"|"team"|"journey"|"agent"|"note", "text": str}, ...],
-              "may_create_leads": bool,
+              "may_create_leads": bool, "team": str (Engage's team for the conversation),
               "mode": "reply"|"draft", "advisor": str, "crm": [str, ...]}  (the last three: drafts)
     returns: {"reply": str, "handover": null | {"team": str, "note": str}, "tools_used": [...], "agent": slug}
     """
@@ -303,6 +303,8 @@ def engage_turn(payload: dict, agent_factory=CallCenterAgent) -> dict:
         agent_config=config,
         trengo_ticket_id=f"engage-{uuid.uuid4().hex[:10]}",
         trengo_dry_run=True,   # a rehearsal: nothing reaches Trengo, Engage hands over itself
+        # Engage's team for the conversation: a handover needs no Trengo team here.
+        engage_team=" ".join(str(payload.get("team") or "").split())[:120] or "the team",
     ):
         before = len(getattr(agent, "messages", []))
         reply = agent.send("\n".join(lines))
