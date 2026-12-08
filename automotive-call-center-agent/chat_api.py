@@ -212,12 +212,26 @@ def opening_context(persona: str, read_only: bool, context: dict,
 
 
 ENGAGE_MAX_MESSAGES = int(os.environ.get("ENGAGE_TURN_MAX_MESSAGES", "40"))
-ENGAGE_SPEAKERS = {"customer": "Customer", "team": "Team", "journey": "Us (automated)", "agent": "You (earlier)"}
+ENGAGE_SPEAKERS = {"customer": "Customer", "team": "Team", "journey": "Us (automated)", "agent": "You (earlier)",
+                   "note": "Internal comment from the team (context only - never quote it to the customer)"}
+ENGAGE_CRM_LINES = 12
+# Draft mode: an advisor asked for a draft in Engage's reply box and sends it
+# themselves - the same rules as the Trengo Assist drafts.
+ENGAGE_DRAFT_INSTRUCTIONS = (
+    "Draft mode: {advisor} from the team reads your reply, may change it, and sends it to the customer under "
+    "their own name. Write only the message to the customer, exactly as it should reach them, on behalf of the "
+    "team - do not introduce yourself or sign with a name, and never add a note, summary or lead details for the "
+    "advisor. You cannot create leads here: when you would, make sure your reply asks for whatever the team "
+    "still needs; the advisor creates the lead from the conversation."
+)
 
 
 def engage_turn(payload: dict, agent_factory=CallCenterAgent) -> dict:
     """One turn of the CRM's Engage inbox: a journey's "Assign to AI agent"
-    step hands the whole conversation over and sends the answer itself.
+    step hands the whole conversation over and sends the answer itself
+    (mode "reply"), or an advisor asks for a draft in the reply box and sends
+    it themselves (mode "draft": read-only, any last speaker, internal
+    comments and the CRM's customer card as context).
 
     A fresh agent per turn, fed the whole conversation (like the Trengo Assist
     drafts), so nothing depends on a session surviving between the customer's
@@ -227,38 +241,60 @@ def engage_turn(payload: dict, agent_factory=CallCenterAgent) -> dict:
 
     payload: {"agent": slug, "channel": "whatsapp"|"email"|..., "channel_name": str,
               "customer": {"name": str, "phone": str},
-              "conversation": [{"from": "customer"|"team"|"journey"|"agent", "text": str}, ...],
-              "may_create_leads": bool}
+              "conversation": [{"from": "customer"|"team"|"journey"|"agent"|"note", "text": str}, ...],
+              "may_create_leads": bool,
+              "mode": "reply"|"draft", "advisor": str, "crm": [str, ...]}  (the last three: drafts)
     returns: {"reply": str, "handover": null | {"team": str, "note": str}, "tools_used": [...], "agent": slug}
     """
+    draft = str(payload.get("mode") or "reply") == "draft"
     conversation = [m for m in (payload.get("conversation") or []) if isinstance(m, dict) and str(m.get("text") or "").strip()]
-    if not conversation or conversation[-1].get("from") != "customer":
+    if not draft:
+        # A journey answers the customer; comments are the team's, not for it.
+        conversation = [m for m in conversation if m.get("from") != "note"]
+    if not conversation:
+        raise ValueError("the conversation is empty")
+    if not draft and conversation[-1].get("from") != "customer":
         raise ValueError("the conversation must end with the customer's message")
 
     slug = str(payload.get("agent") or "").strip() or None
     config = agent_config.fetch_or_none(slug) if agent_config.available() else None
     channel = CHANNEL_EMAIL if str(payload.get("channel") or "").lower() == "email" else CHANNEL_MESSAGING
-    may_create_leads = bool(payload.get("may_create_leads"))
+    may_create_leads = bool(payload.get("may_create_leads")) and not draft
     agent = agent_factory(persona=PERSONA_CUSTOMER, read_only=not may_create_leads, config=config,
                           handover_rehearsal=True, channel=channel)
 
     channel_label = " - ".join(filter(None, [str(payload.get("channel") or "").strip(), " ".join(str(payload.get("channel_name") or "").split())[:120]])) or "messaging"
     customer = payload.get("customer") if isinstance(payload.get("customer"), dict) else {}
+    advisor = " ".join(str(payload.get("advisor") or "").split())[:80] or "An advisor"
     lines = [
         f"[Conversation metadata - not written by the customer] Now ({local_time_label(config)}): {local_now(config)}. "
         f"Channel: {channel_label} (written conversation - reply in the customer's language, "
-        "no greeting on every message, keep it brief). You are answering on your own: what you write is sent to the customer as it is.",
+        "no greeting on every message, keep it brief). "
+        + (ENGAGE_DRAFT_INSTRUCTIONS.format(advisor=advisor) if draft
+           else "You are answering on your own: what you write is sent to the customer as it is."),
     ]
     if customer.get("name"):
         lines.append(f"Customer name: {str(customer['name'])[:120]}.")
     if customer.get("phone"):
         lines.append(f"Phone number: {str(customer['phone'])[:40]}.")
+    crm = [" ".join(str(line).split())[:200] for line in (payload.get("crm") or []) if str(line).strip()] if draft else []
+    if crm:
+        lines.append("\nWhat the CRM shows about this customer (from the CRM, not written by the customer):")
+        lines.extend(f"- {line}" for line in crm[:ENGAGE_CRM_LINES])
     lines.append("\nConversation so far (oldest first):")
     for message in conversation[-ENGAGE_MAX_MESSAGES:]:
         who = ENGAGE_SPEAKERS.get(str(message.get("from")), "Team")
         lines.append(f"{who}: {str(message['text'])[:MAX_MESSAGE_CHARS]}")
-    lines.append("\nWrite your reply to the customer's latest message(s). If they ask for a person, or you cannot "
-                 "help, hand the conversation over (escalate_to_human) and tell them a colleague will reply.")
+    if not draft:
+        lines.append("\nWrite your reply to the customer's latest message(s). If they ask for a person, or you cannot "
+                     "help, hand the conversation over (escalate_to_human) and tell them a colleague will reply.")
+    else:
+        last = next((m for m in reversed(conversation) if m.get("from") != "note"), conversation[-1])
+        lines.append("\n" + ("Write the reply to the customer's latest message(s)." if last.get("from") == "customer"
+                              else "The team wrote last: write the follow-up the team should send now."))
+        lines.append("If a colleague should take this over (the customer asks for a person, or it needs someone you "
+                     "can't stand in for), still write the best reply to send now, and call escalate_to_human with "
+                     "the reason so the advisor sees it.")
 
     with agent_context.conversation(
         agent_slug=(config or {}).get("slug"),
@@ -277,6 +313,7 @@ def engage_turn(payload: dict, agent_factory=CallCenterAgent) -> dict:
         "handover": {"team": handed_to, "note": note} if handed_to else None,
         "tools_used": tools_used,
         "agent": (config or {}).get("slug") or slug,
+        "mode": "draft" if draft else "reply",
     }
 
 
@@ -521,7 +558,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             _log(f"engage turn failed: {exc.__class__.__name__}: {exc}")
             self._send_json(500, {"error": f"agent error ({exc.__class__.__name__})"})
             return
-        _log(f"[{result.get('agent') or 'built-in'}] engage turn ({len(result['reply'])} chars out, "
+        _log(f"[{result.get('agent') or 'built-in'}] engage {result.get('mode', 'reply')} ({len(result['reply'])} chars out, "
              f"tools: {','.join(result['tools_used']) or '-'}{', handover' if result['handover'] else ''})")
         self._send_json(200, result)
 
