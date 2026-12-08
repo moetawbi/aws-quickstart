@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import threading
+import time
 from datetime import datetime
 from difflib import SequenceMatcher
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -259,9 +260,15 @@ class CallCenterAgent:
                 if getattr(tool, "name", None) in allowed or _is_memory_tool(tool)
             ]
 
-    def send(self, user_input: str) -> str:
+    def send(self, user_input: str, on_progress=None) -> str:
+        """Run one turn and return the reply. With `on_progress`, the turn is
+        streamed: it is called as `on_progress(text_so_far, tool_or_None)`
+        while the reply is written (at most every PROGRESS_INTERVAL seconds)
+        and when a tool starts, so a chat can show the reply growing. The
+        returned reply is the same either way (_turn_text)."""
         self.messages.append({"role": "user", "content": user_input})
         turn_start = len(self.messages)
+        progress = _Progress(on_progress) if on_progress else None
 
         # The tool runner exits when no client tool ran; a long server turn
         # can end with stop_reason "pause_turn", so restart it (bounded)
@@ -276,8 +283,10 @@ class CallCenterAgent:
                 system=self.system_blocks,
                 tools=self.tools,
                 messages=self.messages,
+                **({"stream": True} if progress else {}),
             )
-            for message in runner:
+            for item in runner:
+                message = progress.consume(item) if progress else item
                 last = message
                 # Mirror the history - the runner keeps its own copy and
                 # does not expose it. Content blocks (thinking included)
@@ -301,6 +310,54 @@ class CallCenterAgent:
                 "else I can do for your vehicle today?"
             )
         return _turn_text([m for m in self.messages[turn_start:] if m["role"] == "assistant"])
+
+
+PROGRESS_INTERVAL = 0.12
+
+
+class _Progress:
+    """Turns a streamed turn's events into `on_progress(text, tool)` calls:
+    the reply text written so far (every text block of the turn, in order)
+    and the tool the model just started, throttled to PROGRESS_INTERVAL."""
+
+    def __init__(self, callback):
+        self.callback = callback
+        self.blocks: list[str] = []
+        self.tool: str | None = None
+        self.last_sent = 0.0
+
+    def consume(self, stream):
+        for event in stream:
+            kind = getattr(event, "type", "")
+            if kind == "content_block_start":
+                block = getattr(event, "content_block", None)
+                block_type = getattr(block, "type", "")
+                if block_type == "text":
+                    self.blocks.append("")
+                elif block_type in ("tool_use", "server_tool_use"):
+                    self.tool = getattr(block, "name", None)
+                    self._emit(force=True)
+            elif kind == "content_block_delta" and getattr(getattr(event, "delta", None), "type", "") == "text_delta":
+                if not self.blocks:
+                    self.blocks.append("")
+                self.blocks[-1] += event.delta.text
+                self.tool = None
+                self._emit()
+        self._emit(force=True)
+        return stream.get_final_message()
+
+    def text(self) -> str:
+        return "\n\n".join(block.strip() for block in self.blocks if block.strip())
+
+    def _emit(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self.last_sent < PROGRESS_INTERVAL:
+            return
+        self.last_sent = now
+        try:
+            self.callback(self.text(), self.tool)
+        except Exception as exc:  # a reader that went away never breaks the turn
+            print(f"[agent] progress callback failed: {exc.__class__.__name__}", file=sys.stderr)
 
 
 def _turn_text(assistant_messages: list[dict]) -> str:

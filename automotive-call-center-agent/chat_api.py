@@ -280,6 +280,37 @@ def engage_turn(payload: dict, agent_factory=CallCenterAgent) -> dict:
     }
 
 
+def first_turn(opening: str, persona: str, message: str) -> str:
+    """A new session's first turn: its metadata, then the person's message."""
+    who = "Their first message" if persona == PERSONA_INTERNAL else "The customer's first message"
+    return f"{opening}\n\n{who}:\n{message}"
+
+
+class _LineWriter:
+    """A streamed reply: newline-delimited JSON, flushed line by line, on a
+    connection that closes when the turn ends (HTTP/1.0, no length). A reader
+    that has gone away only stops the writing, never the turn - the session's
+    history must still record it."""
+
+    def __init__(self, handler: BaseHTTPRequestHandler):
+        self.wfile = handler.wfile
+        self.open = True
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/x-ndjson")
+        handler.send_header("Cache-Control", "no-cache")
+        handler.send_header("X-Accel-Buffering", "no")
+        handler.end_headers()
+
+    def write(self, payload: dict) -> None:
+        if not self.open:
+            return
+        try:
+            self.wfile.write((json.dumps(payload, ensure_ascii=False) + "\n").encode())
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.open = False
+
+
 class ChatServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -386,6 +417,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             actor_grant = str(payload.get("actor_grant") or context.get("actor_grant") or "").strip() or None
 
         agent_slug = str(payload.get("agent") or "").strip() or None
+        streaming = bool(payload.get("stream"))
 
         handover = payload.get("handover")
         if handover not in (None, "", "dry_run"):
@@ -397,6 +429,19 @@ class ChatHandler(BaseHTTPRequestHandler):
 
         session, is_new = STORE.get_or_create(session_id, persona, read_only, actor_grant, agent_slug,
                                               rehearsal)
+
+        # Streamed: one JSON line per update ({"type": "progress", "text",
+        # "tool"}), then {"type": "done", ...the usual reply...} or
+        # {"type": "error", "status", "error"}. Headers go out now, before the
+        # model runs, so the CRM can show the reply as it is written.
+        lines = _LineWriter(self) if streaming else None
+        on_progress = (lambda text, tool: lines.write({"type": "progress", "text": text, "tool": tool})) if lines else None
+
+        def finish(status: int, body: dict) -> None:
+            if lines:
+                lines.write({"type": "done" if status == 200 else "error", "status": status, **body})
+            else:
+                self._send_json(status, body)
 
         try:
             # One turn at a time per session: the agent mirrors its own
@@ -410,11 +455,14 @@ class ChatHandler(BaseHTTPRequestHandler):
                 trengo_ticket_id=f"rehearsal-{session_id}" if rehearsal else None,
                 trengo_dry_run=True,
             ):
-                if is_new:
-                    session.agent.send(opening_context(persona, read_only, context, rehearsal,
-                                                       getattr(session.agent, "config", None)))
+                # A new session's metadata travels with its first message, in
+                # one turn: answering the metadata on its own first cost a
+                # whole extra model call on every first message.
+                turn = (first_turn(opening_context(persona, read_only, context, rehearsal,
+                                                   getattr(session.agent, "config", None)), persona, message)
+                        if is_new else message)
                 before = len(session.agent.messages)
-                reply = session.agent.send(message)
+                reply = session.agent.send(turn, on_progress=on_progress) if on_progress else session.agent.send(turn)
                 tools_used = self._tools_used(session.agent.messages[before:])
                 handed_to = agent_context.handed_over()
                 handed_over = {"team": handed_to, "note": agent_context.handover_note()} if handed_to else None
@@ -422,22 +470,23 @@ class ChatHandler(BaseHTTPRequestHandler):
                 session.last_used = time.time()
         except anthropic.RateLimitError as exc:
             retry = exc.response.headers.get("retry-after", "60")
-            self._send_json(429, {"error": "the model is rate limited", "retry_after": retry})
+            finish(429, {"error": "the model is rate limited", "retry_after": retry})
             return
         except anthropic.APIStatusError as exc:
-            self._send_json(502, {"error": f"model API error {exc.status_code}: {exc.message}"})
+            finish(502, {"error": f"model API error {exc.status_code}: {exc.message}"})
             return
         except anthropic.APIConnectionError:
-            self._send_json(504, {"error": "could not reach the model API"})
+            finish(504, {"error": "could not reach the model API"})
             return
         except Exception as exc:  # never leak a traceback to the CRM
             _log(f"session {session_id} failed: {exc.__class__.__name__}: {exc}")
-            self._send_json(500, {"error": f"agent error ({exc.__class__.__name__})"})
+            finish(500, {"error": f"agent error ({exc.__class__.__name__})"})
             return
 
         _log(f"[{(session.config or {}).get('slug') or 'built-in'}] {persona} session {session_id} turn {session.turns} "
-             f"({len(message)} chars in, {len(reply)} out, tools: {','.join(tools_used) or '-'})")
-        self._send_json(200, {
+             f"({len(message)} chars in, {len(reply)} out, tools: {','.join(tools_used) or '-'}"
+             f"{', streamed' if streaming else ''})")
+        finish(200, {
             "session_id": session_id,
             "agent": (session.config or {}).get("slug") or agent_slug,
             "agent_name": (session.config or {}).get("name"),
