@@ -221,8 +221,10 @@ ENGAGE_DRAFT_INSTRUCTIONS = (
     "Draft mode: {advisor} from the team reads your reply, may change it, and sends it to the customer under "
     "their own name. Write only the message to the customer, exactly as it should reach them, on behalf of the "
     "team - do not introduce yourself or sign with a name, and never add a note, summary or lead details for the "
-    "advisor. You cannot create leads here: when you would, make sure your reply asks for whatever the team "
-    "still needs; the advisor creates the lead from the conversation."
+    "advisor. The sender is the team, so write as them: \"I'll check\" or \"we'll check\", never \"the team will "
+    "check\" or \"a colleague will contact you\" about something the sender can do in this conversation. You "
+    "cannot create leads here: when you would, make sure your reply asks for whatever the team still needs; the "
+    "advisor creates the lead from the conversation."
 )
 
 
