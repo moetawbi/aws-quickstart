@@ -31,6 +31,7 @@ import agent_config
 import agent_stores
 import model_health
 from knowledge import get_knowledge_text
+import memory_store
 from memory_store import FileMemoryTool, ReadOnlyFileMemoryTool, memory_dir
 from prompts import INTERNAL_SYSTEM_PROMPT, SYSTEM_PROMPT
 from tools import READ_ONLY_TOOLS, TOOLS, escalate_to_human
@@ -242,6 +243,7 @@ class CallCenterAgent:
         # Read-only surface: no booking, cancelling, lead creation or
         # escalation, and memory can be viewed but never edited.
         memory = memory_tool_for(config, read_only)
+        self.memory = memory
         tools = list(READ_ONLY_TOOLS if read_only else TOOLS)
         if read_only and handover_rehearsal and persona == PERSONA_CUSTOMER:
             tools.append(escalate_to_human)
@@ -267,6 +269,8 @@ class CallCenterAgent:
         while the reply is written (at most every PROGRESS_INTERVAL seconds)
         and when a tool starts, so a chat can show the reply growing. The
         returned reply is the same either way (_turn_text)."""
+        if not self.messages:
+            user_input = self._with_memory_brief(user_input)
         self.messages.append({"role": "user", "content": user_input})
         turn_start = len(self.messages)
         progress = _Progress(on_progress) if on_progress else None
@@ -293,6 +297,20 @@ class CallCenterAgent:
                 "else I can do for your vehicle today?"
             )
         return _turn_text([m for m in self.messages[turn_start:] if m["role"] == "assistant"])
+
+    def _with_memory_brief(self, user_input):
+        """The conversation's first message, with what the agent's memory holds
+        in front of it: the persona tells the agent to check its memory at the
+        start, and viewing it cost one or two model calls each time (two of a
+        Trengo draft's three or four, on 2026-12-09, for an empty notebook)."""
+        if not memory_store.BRIEF_ENABLED or not isinstance(user_input, str):
+            return user_input
+        try:
+            brief = self.memory.brief()
+        except Exception as exc:  # a notebook that can't be read never blocks the turn
+            print(f"[agent] memory brief failed: {exc.__class__.__name__}", file=sys.stderr)
+            return user_input
+        return f"{brief}\n\n{user_input}"
 
     def _run_turn(self, progress):
         """The model calls of one turn; returns the last message (or None)."""

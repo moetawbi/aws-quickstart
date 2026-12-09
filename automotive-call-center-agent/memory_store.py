@@ -30,10 +30,23 @@ from pathlib import Path
 
 from anthropic.lib.tools import BetaAbstractMemoryTool
 
+import agent_stores
+
 MAX_FILE_BYTES = int(os.environ.get("MEMORY_MAX_FILE_BYTES", "100000"))
 MAX_TOTAL_BYTES = int(os.environ.get("MEMORY_MAX_TOTAL_BYTES", "2000000"))
 MAX_FILES = int(os.environ.get("MEMORY_MAX_FILES", "200"))
 VIRTUAL_ROOT = "/memories"
+
+# The memory brief: what the agent would find in its memory, put in the
+# first message of a conversation so it doesn't spend model calls viewing it
+# (on 2026-12-09 two of a Trengo draft's 3-4 calls went on viewing an empty
+# /memories). Up to MEMORY_BRIEF_MAX_BYTES the files are shown whole; above
+# it, only their names. MEMORY_BRIEF=0 switches it off.
+BRIEF_ENABLED = os.environ.get("MEMORY_BRIEF", "1").strip().lower() not in ("0", "false", "off", "no")
+BRIEF_MAX_BYTES = int(os.environ.get("MEMORY_BRIEF_MAX_BYTES", "8000"))
+BRIEF_MAX_ENTRIES = 40
+BRIEF_HEADING = ("[Memory - already opened for you at the start of this conversation, "
+                 "not written by the customer]")
 
 
 def memory_dir() -> Path:
@@ -51,6 +64,49 @@ class FileMemoryTool(BetaAbstractMemoryTool):
         self.root = (root or memory_dir()).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+
+    # -- the brief ----------------------------------------------------------------
+
+    def _brief_files(self) -> list[Path]:
+        """The notebook's files. The shared notebook leaves out agents/, where
+        agents with their own memory keep their notes."""
+        shared = self.root == memory_dir().resolve()
+        files = []
+        for path in sorted(self.root.rglob("*")):
+            if not path.is_file():
+                continue
+            parts = path.relative_to(self.root).parts
+            if shared and parts and parts[0] == agent_stores.AGENTS_DIRNAME:
+                continue
+            files.append(path)
+        return files
+
+    def brief(self, max_bytes: int | None = None) -> str:
+        """What viewing /memories (and its files) would show, for the first
+        message of a conversation: the files whole when they fit in
+        `max_bytes`, else their names - the agent views the ones it needs."""
+        limit = BRIEF_MAX_BYTES if max_bytes is None else max_bytes
+        with self._lock:
+            files = self._brief_files()
+            if not files:
+                return (f"{BRIEF_HEADING}\nYour memory ({VIRTUAL_ROOT}) is empty: there is nothing "
+                        "in it to look up, so don't view it.")
+            sizes = {path: path.stat().st_size for path in files}
+            lines = [BRIEF_HEADING]
+            if sum(sizes.values()) <= limit:
+                lines.append(f"Everything in {VIRTUAL_ROOT} is below, so you don't need to view it:")
+                for path in files:
+                    text = path.read_text(encoding="utf-8", errors="replace").strip()
+                    lines.append(f"--- {VIRTUAL_ROOT}/{path.relative_to(self.root).as_posix()} ---")
+                    lines.append(text or "(empty file)")
+            else:
+                lines.append(f"Files in {VIRTUAL_ROOT} (too long to show here - view one with the "
+                             "memory tool only when it is relevant to this conversation):")
+                for path in files[:BRIEF_MAX_ENTRIES]:
+                    lines.append(f"{VIRTUAL_ROOT}/{path.relative_to(self.root).as_posix()} ({sizes[path]} bytes)")
+                if len(files) > BRIEF_MAX_ENTRIES:
+                    lines.append(f"... and {len(files) - BRIEF_MAX_ENTRIES} more")
+            return "\n".join(lines)
 
     # -- path & size guards ----------------------------------------------------
 
