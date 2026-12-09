@@ -52,6 +52,24 @@ check("an agent's own notebook shows its files whole",
       "--- /memories/customers.md ---" in own_brief and "Rami prefers WhatsApp." in own_brief
       and "don't need to view it" in own_brief)
 
+
+def command(**kwargs):
+    return SimpleNamespace(view_range=None, **kwargs)
+
+
+check("the shared tool lists no agents/ and can't open one",
+      "is empty" in shared.view(command(path="/memories"))
+      and shared.view(command(path="/memories/agents/anb-motorsports/customers.md")).startswith("Error")
+      and shared.view(command(path="/memories/agents")).startswith("Error"))
+check("nor write, move or delete there",
+      shared.create(command(path="/memories/agents/anb-motorsports/x.md", file_text="x")).startswith("Error")
+      and shared.delete(command(path="/memories/agents/anb-motorsports")).startswith("Error")
+      and shared.rename(command(old_path="/memories/agents/anb-motorsports/customers.md",
+                                new_path="/memories/stolen.md")).startswith("Error")
+      and (ROOT / "agents" / "anb-motorsports" / "customers.md").exists())
+check("the agent itself still reads its own notes",
+      "Rami prefers WhatsApp." in own.view(command(path="/memories/customers.md")))
+
 # -- small: shown whole ---------------------------------------------------------------------
 (ROOT / "learnings.md").write_text("Nahr El Mot is closed on Saturdays.\n", encoding="utf-8")
 (ROOT / "issues.md").write_text("", encoding="utf-8")

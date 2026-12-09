@@ -64,22 +64,20 @@ class FileMemoryTool(BetaAbstractMemoryTool):
         self.root = (root or memory_dir()).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        # The shared notebook holds agents/<slug>/, the notebooks of agents
+        # with their own memory: never shown, read or written through it.
+        self.shared = self.root == memory_dir().resolve()
+        self._private = self.root / agent_stores.AGENTS_DIRNAME
 
     # -- the brief ----------------------------------------------------------------
 
+    def _is_private(self, path: Path) -> bool:
+        """Inside another agent's own notebook (shared notebook only)."""
+        return self.shared and (path == self._private or self._private in path.parents)
+
     def _brief_files(self) -> list[Path]:
-        """The notebook's files. The shared notebook leaves out agents/, where
-        agents with their own memory keep their notes."""
-        shared = self.root == memory_dir().resolve()
-        files = []
-        for path in sorted(self.root.rglob("*")):
-            if not path.is_file():
-                continue
-            parts = path.relative_to(self.root).parts
-            if shared and parts and parts[0] == agent_stores.AGENTS_DIRNAME:
-                continue
-            files.append(path)
-        return files
+        """The notebook's files, other agents' notebooks left out."""
+        return [path for path in sorted(self.root.rglob("*")) if path.is_file() and not self._is_private(path)]
 
     def brief(self, max_bytes: int | None = None) -> str:
         """What viewing /memories (and its files) would show, for the first
@@ -122,6 +120,8 @@ class FileMemoryTool(BetaAbstractMemoryTool):
         candidate = (self.root / cleaned).resolve() if cleaned else self.root
         if candidate != self.root and self.root not in candidate.parents:
             return None
+        if self._is_private(candidate):
+            return None  # another agent's own notes
         return candidate
 
     def _usage(self) -> tuple[int, int]:
@@ -152,7 +152,7 @@ class FileMemoryTool(BetaAbstractMemoryTool):
             if target is None:
                 return f"Error: path {command.path} is outside the memory directory."
             if target.is_dir():
-                entries = sorted(target.rglob("*"))
+                entries = [entry for entry in sorted(target.rglob("*")) if not self._is_private(entry)]
                 if not entries:
                     return f"Directory {command.path or VIRTUAL_ROOT} is empty."
                 listing = []
@@ -254,6 +254,8 @@ class FileMemoryTool(BetaAbstractMemoryTool):
     def clear_all_memory(self) -> str:
         with self._lock:
             for entry in self.root.iterdir():
+                if self._is_private(entry):
+                    continue  # other agents' notebooks
                 if entry.is_dir():
                     shutil.rmtree(entry)
                 else:
