@@ -29,6 +29,7 @@ import anthropic
 
 import agent_config
 import agent_stores
+import model_health
 from knowledge import get_knowledge_text
 from memory_store import FileMemoryTool, ReadOnlyFileMemoryTool, memory_dir
 from prompts import INTERNAL_SYSTEM_PROMPT, SYSTEM_PROMPT
@@ -274,6 +275,28 @@ class CallCenterAgent:
         # can end with stop_reason "pause_turn", so restart it (bounded)
         # with the paused assistant turn already appended to the history.
         last = None
+        try:
+            last = self._run_turn(progress)
+        except anthropic.APIError as exc:
+            # /healthz reports it: a refused key must not fail quietly for days.
+            model_health.record_model_error(exc)
+            raise
+        model_health.record_model_ok()
+
+        if last is None:
+            return ""
+        if last.stop_reason == "refusal":
+            details = getattr(last, "stop_details", None)
+            explanation = getattr(details, "explanation", None) if details else None
+            return explanation or (
+                "I'm sorry, I can't help with that request. Is there anything "
+                "else I can do for your vehicle today?"
+            )
+        return _turn_text([m for m in self.messages[turn_start:] if m["role"] == "assistant"])
+
+    def _run_turn(self, progress):
+        """The model calls of one turn; returns the last message (or None)."""
+        last = None
         for _ in range(MAX_PAUSE_RESTARTS + 1):
             runner = self.client.beta.messages.tool_runner(
                 model=self.model,
@@ -299,17 +322,7 @@ class CallCenterAgent:
                 break
         else:
             raise RuntimeError("Turn still paused after maximum restarts.")
-
-        if last is None:
-            return ""
-        if last.stop_reason == "refusal":
-            details = getattr(last, "stop_details", None)
-            explanation = getattr(details, "explanation", None) if details else None
-            return explanation or (
-                "I'm sorry, I can't help with that request. Is there anything "
-                "else I can do for your vehicle today?"
-            )
-        return _turn_text([m for m in self.messages[turn_start:] if m["role"] == "assistant"])
+        return last
 
 
 PROGRESS_INTERVAL = 0.12

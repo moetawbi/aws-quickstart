@@ -54,8 +54,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import model_health
 import trengo
 from trengo_worker import TrengoWorker
+
+# Outcomes that mean a ticket was handled; "error" = no draft. Skips and waits say nothing
+# about whether drafting works, so /healthz ignores them.
+WORK_DONE = ("drafted", "replied", "handed_over")
 
 WEBHOOK_PATH = os.environ.get("TRENGO_WEBHOOK_PATH", "/webhooks/trengo")
 PORT = int(os.environ.get("TRENGO_WEBHOOK_PORT", "8080"))
@@ -151,8 +156,11 @@ class TicketQueue:
                 # waited: behind other tickets here; took: reading Trengo, the model, posting.
                 waited = f"waited {started - rung_at:.1f}s, " if rung_at is not None else ""
                 _log(f"ticket {ticket_id}: {outcome} ({waited}took {time.monotonic() - started:.1f}s)")
+                if outcome in WORK_DONE or outcome == "error":
+                    model_health.record_work(outcome != "error")   # /healthz: are drafts coming out?
             except Exception as exc:  # one bad ticket must not kill the consumer
                 _log(f"ticket {ticket_id}: crashed ({exc.__class__.__name__}: {exc})")
+                model_health.record_work(False)
             finally:
                 with self._lock:
                     self._active -= 1
@@ -201,7 +209,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if urlparse(self.path).path == "/healthz":
-            self._respond(200, {"ok": True})
+            self._respond(200, {"ok": True, "service": "trengo", **model_health.snapshot()})
         else:
             self._respond(404, {"error": "not found"})
 

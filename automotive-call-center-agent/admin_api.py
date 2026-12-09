@@ -44,6 +44,7 @@ import agent_stores
 import catalogue
 import knowledge
 import memory_store
+import model_health
 import retrieval
 
 BIND = os.environ.get("ADMIN_API_BIND", "127.0.0.1")
@@ -225,7 +226,7 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.split("?")[0] == "/healthz":
-            self._send_json(200, {"ok": True})
+            self._send_json(200, {"ok": True, "service": "admin", **model_health.snapshot()})
             return
         if not self._authorized():
             self._send_json(401, {"error": "bad or missing admin token"})

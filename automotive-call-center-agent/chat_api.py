@@ -6,7 +6,7 @@
 Endpoints (JSON in, JSON out; every request must carry the token as
 ``Authorization: Bearer <CHAT_API_TOKEN>`` or ``X-Chat-Token``):
 
-    GET    /healthz                     liveness, no token required
+    GET    /healthz                     liveness + how this process's Claude calls went (model_health), no token
     GET    /chat/sessions               live sessions (id, persona, turns, age)
     POST   /chat                        send one message, get the reply
     POST   /engage/turn                 answer one turn of an Engage conversation (see engage_turn)
@@ -68,6 +68,7 @@ import anthropic
 
 import agent_config
 import agent_context
+import model_health
 from agent import (CHANNEL_EMAIL, CHANNEL_MESSAGING, PERSONA_CUSTOMER, PERSONA_INTERNAL, PERSONAS, CallCenterAgent,
                    local_now, local_time_label)
 
@@ -406,7 +407,7 @@ class ChatHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/")
         if path == "/healthz":
-            self._send_json(200, {"ok": True, "service": "chat"})
+            self._send_json(200, {"ok": True, "service": "chat", **model_health.snapshot()})
             return
         if not self._authorized():
             self._send_json(401, {"error": "bad or missing chat token"})
