@@ -107,6 +107,8 @@ iteration ends when Claude has a final spoken reply for the caller.
 | `CALL_CENTER_EFFORT` | `medium` | Thinking effort: `low`–`max`. `low` for fastest responses, `high`+ for harder reasoning |
 | `CRM_API_BASE_URL` | — (mock CRM) | Base URL of your CRM's REST API; setting it switches the agent from the mock to the live CRM |
 | `CRM_API_KEY` | — | Bearer token sent as `Authorization: Bearer <key>` on CRM requests |
+| `CRM_HOME_ORGANISATION` | `1` | The CRM organisation `CRM_API_BASE_URL` belongs to (ANB). A request naming another one in `X-Organisation` is served at the address the CRM lists for it, with its own stores (`organisations.py`) |
+| `ORGANISATIONS_TTL_SECONDS` / `ORGANISATIONS_TIMEOUT` | `300` / `10` | How long the CRM's list of organisations is kept, and the time limit for reading it |
 | `CRM_TIMEOUT_SECONDS` | `10` | CRM HTTP request timeout |
 | `KNOWLEDGE_DIR` | `./knowledge` | Directory of reference documents to load at startup |
 | `KNOWLEDGE_MAX_CHARS_PER_FILE` | `100000` | Per-file size cap (larger files are truncated with a marker) |

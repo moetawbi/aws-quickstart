@@ -13,6 +13,9 @@ Two rules shape this:
 - **Never go silent.** If the CRM is unreachable or has no such agent, the
   caller falls back to the built-in prompts rather than failing the call — a
   customer on the phone must still be answered.
+
+Agents belong to a CRM organisation: the config comes from that organisation's
+address and is cached per organisation, since slugs repeat (organisations.py).
 """
 
 from __future__ import annotations
@@ -23,6 +26,8 @@ import time
 
 import requests
 
+import organisations
+
 CONFIG_TTL = float(os.environ.get("AGENT_CONFIG_TTL_SECONDS", "300"))
 TIMEOUT = float(os.environ.get("AGENT_CONFIG_TIMEOUT", "10"))
 
@@ -31,17 +36,21 @@ class AgentConfigError(RuntimeError):
     """The CRM could not give us a usable config."""
 
 
-_cache: dict[str, tuple[float, dict]] = {}
+_cache: dict[tuple[int, str], tuple[float, dict]] = {}
 _lock = threading.Lock()
 
 
 def _base_url() -> str:
-    return os.environ.get("CRM_API_BASE_URL", "").strip().rstrip("/")
+    """The CRM's agent API for this request's organisation."""
+    try:
+        return organisations.crm_base_url()
+    except organisations.OrganisationError as exc:
+        raise AgentConfigError(str(exc)) from exc
 
 
 def available() -> bool:
     """Whether agent configs can be fetched at all (the CRM is configured)."""
-    return bool(_base_url())
+    return bool(os.environ.get("CRM_API_BASE_URL", "").strip())
 
 
 def fetch(slug: str | None = None, *, refresh: bool = False) -> dict:
@@ -54,7 +63,7 @@ def fetch(slug: str | None = None, *, refresh: bool = False) -> dict:
     if not base:
         raise AgentConfigError("CRM_API_BASE_URL is not set; no agent configs available.")
 
-    key = slug or "__default__"
+    key = (organisations.current(), slug or "__default__")
 
     if not refresh:
         with _lock:

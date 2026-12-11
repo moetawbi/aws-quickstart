@@ -25,16 +25,23 @@ Two interchangeable implementations of the same interface:
 Both return plain dicts. Failures come back as ``{"error": ...}`` dicts
 (never exceptions) so the tools layer can hand them to the model, which
 recovers conversationally.
+
+``CurrentCRM`` is what the tools hold: it hands each call to the client of the
+request's CRM organisation, at that organisation's own address
+(organisations.py), so a conversation for one organisation never reads another's
+customers.
 """
 
 from __future__ import annotations
 
 import os
+import threading
 
 import requests
 
 import agent_context
 import data_store as db
+import organisations
 
 DEFAULT_TIMEOUT = float(os.environ.get("CRM_TIMEOUT_SECONDS", "10"))
 
@@ -246,8 +253,46 @@ class RestCRM:
 
 def get_crm() -> MockCRM | RestCRM:
     """Select the CRM backend from the environment (RestCRM when
-    CRM_API_BASE_URL is set, MockCRM otherwise)."""
+    CRM_API_BASE_URL is set, MockCRM otherwise) - the home organisation's."""
     base_url = os.environ.get("CRM_API_BASE_URL", "").strip()
     if base_url:
         return RestCRM(base_url, api_key=os.environ.get("CRM_API_KEY", ""))
     return MockCRM()
+
+
+class _UnknownOrganisationCRM:
+    """Every call answers that the organisation can't be reached, as an error
+    the model can pass on, like any other CRM failure."""
+
+    def __init__(self, message: str):
+        self.message = message
+
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: {"error": self.message}
+
+
+class CurrentCRM:
+    """The CRM client of the request's organisation (one RestCRM per
+    organisation address; the home one is built from the environment)."""
+
+    def __init__(self):
+        self._clients: dict[str, MockCRM | RestCRM] = {}
+        self._home = get_crm()
+        self._lock = threading.Lock()
+
+    def client(self) -> MockCRM | RestCRM | _UnknownOrganisationCRM:
+        if organisations.is_home():
+            return self._home
+        try:
+            base_url = organisations.crm_base_url()
+        except organisations.OrganisationError as exc:
+            return _UnknownOrganisationCRM(str(exc))
+        with self._lock:
+            client = self._clients.get(base_url)
+            if client is None:
+                client = RestCRM(base_url, api_key=os.environ.get("CRM_API_KEY", ""))
+                self._clients[base_url] = client
+            return client
+
+    def __getattr__(self, name):
+        return getattr(self.client(), name)

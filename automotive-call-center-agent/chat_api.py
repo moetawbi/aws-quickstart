@@ -69,6 +69,7 @@ import anthropic
 import agent_config
 import agent_context
 import model_health
+import organisations
 from agent import (CHANNEL_EMAIL, CHANNEL_MESSAGING, PERSONA_CUSTOMER, PERSONA_INTERNAL, PERSONAS, CallCenterAgent,
                    local_now, local_time_label)
 
@@ -77,6 +78,11 @@ PORT = int(os.environ.get("CHAT_API_PORT", "8082"))
 SESSION_TTL = int(os.environ.get("CHAT_SESSION_TTL_SECONDS", str(2 * 60 * 60)))
 MAX_SESSIONS = int(os.environ.get("CHAT_MAX_SESSIONS", "200"))
 MAX_MESSAGE_CHARS = int(os.environ.get("CHAT_MAX_MESSAGE_CHARS", "8000"))
+
+
+def _organisation_tag() -> str:
+    """'org 2 / ' in log lines for any organisation but the home one."""
+    return "" if organisations.is_home() else f"org {organisations.current()} / "
 
 
 def _log(text: str) -> None:
@@ -90,6 +96,9 @@ class Session:
                  actor_grant: str | None = None, agent_slug: str | None = None,
                  handover_rehearsal: bool = False):
         self.id = session_id
+        # Built inside the request's organisation (stores, settings, CRM calls).
+        self.organisation = organisations.current()
+        self.key = (self.organisation, session_id)
         self.persona = persona
         self.read_only = read_only
         self.handover_rehearsal = handover_rehearsal
@@ -114,26 +123,29 @@ class SessionStore:
     """TTL + size capped session registry, safe across handler threads."""
 
     def __init__(self):
-        self._sessions: dict[str, Session] = {}
+        # Keyed by (organisation, session id): the CRM's ids repeat between
+        # organisations, and a session holds one organisation's actor grant.
+        self._sessions: dict[tuple[int, str], Session] = {}
         self._lock = threading.Lock()
 
     def _evict_locked(self) -> None:
         cutoff = time.time() - SESSION_TTL
-        for sid in [s.id for s in self._sessions.values() if s.last_used < cutoff]:
-            self._sessions.pop(sid, None)
-            _log(f"session {sid} expired")
+        for key in [s.key for s in self._sessions.values() if s.last_used < cutoff]:
+            self._sessions.pop(key, None)
+            _log(f"session {key[1]} (organisation {key[0]}) expired")
         while len(self._sessions) > MAX_SESSIONS:
             oldest = min(self._sessions.values(), key=lambda s: s.last_used)
-            self._sessions.pop(oldest.id, None)
-            _log(f"session {oldest.id} evicted (cap {MAX_SESSIONS})")
+            self._sessions.pop(oldest.key, None)
+            _log(f"session {oldest.id} (organisation {oldest.organisation}) evicted (cap {MAX_SESSIONS})")
 
     def get_or_create(self, session_id: str, persona: str, read_only: bool,
                       actor_grant: str | None = None,
                       agent_slug: str | None = None,
                       handover_rehearsal: bool = False) -> tuple[Session, bool]:
+        key = (organisations.current(), session_id)
         with self._lock:
             self._evict_locked()
-            existing = self._sessions.get(session_id)
+            existing = self._sessions.get(key)
             # A persona or permission change starts a fresh conversation
             # rather than continuing one under different rules.
             # A different agent is a different conversation, like a persona change.
@@ -141,7 +153,7 @@ class SessionStore:
                              or existing.read_only != read_only
                              or existing.agent_slug != agent_slug
                              or existing.handover_rehearsal != handover_rehearsal):
-                self._sessions.pop(session_id, None)
+                self._sessions.pop(key, None)
                 existing = None
             if existing:
                 # Refresh the grant: the CRM reissues it as it nears expiry.
@@ -149,14 +161,17 @@ class SessionStore:
                     existing.actor_grant = actor_grant
                 return existing, False
             session = Session(session_id, persona, read_only, actor_grant, agent_slug, handover_rehearsal)
-            self._sessions[session_id] = session
+            self._sessions[key] = session
             return session, True
 
     def drop(self, session_id: str) -> bool:
+        """End one of the request's organisation's sessions."""
         with self._lock:
-            return self._sessions.pop(session_id, None) is not None
+            return self._sessions.pop((organisations.current(), session_id), None) is not None
 
     def listing(self) -> list[dict]:
+        """The request's organisation's live sessions."""
+        organisation = organisations.current()
         with self._lock:
             self._evict_locked()
             return [
@@ -164,6 +179,7 @@ class SessionStore:
                  "agent": s.agent_slug, "has_actor": bool(s.actor_grant),
                  "turns": s.turns, "idle_seconds": int(time.time() - s.last_used)}
                 for s in sorted(self._sessions.values(), key=lambda s: s.last_used, reverse=True)
+                if s.organisation == organisation
             ]
 
 
@@ -384,6 +400,15 @@ class ChatHandler(BaseHTTPRequestHandler):
             supplied = auth[len("Bearer "):]
         return bool(self.server.token) and hmac.compare_digest(supplied, self.server.token)
 
+    def _organisation(self) -> int | None:
+        """The organisation the CRM named (X-Organisation), or None after
+        refusing one this runtime can't serve."""
+        try:
+            return organisations.from_header(self.headers.get(organisations.HEADER))
+        except organisations.OrganisationError as exc:
+            self._send_json(exc.status, {"error": str(exc)})
+            return None
+
     def _body(self) -> dict | None:
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
@@ -413,7 +438,11 @@ class ChatHandler(BaseHTTPRequestHandler):
             self._send_json(401, {"error": "bad or missing chat token"})
             return
         if path == "/chat/sessions":
-            self._send_json(200, {"sessions": STORE.listing()})
+            organisation = self._organisation()
+            if organisation is None:
+                return
+            with agent_context.organisation(organisation):
+                self._send_json(200, {"sessions": STORE.listing()})
             return
         self._send_json(404, {"error": "not found"})
 
@@ -421,6 +450,14 @@ class ChatHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._send_json(401, {"error": "bad or missing chat token"})
             return
+        organisation = self._organisation()
+        if organisation is None:
+            return
+        # Sessions, the agent's settings and stores, and its CRM calls follow it.
+        with agent_context.organisation(organisation):
+            self._post()
+
+    def _post(self):
         path = self.path.split("?")[0].rstrip("/")
         if path == "/engage/turn":
             self._engage_turn()
@@ -525,7 +562,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             finish(500, {"error": f"agent error ({exc.__class__.__name__})"})
             return
 
-        _log(f"[{(session.config or {}).get('slug') or 'built-in'}] {persona} session {session_id} turn {session.turns} "
+        _log(f"[{_organisation_tag()}{(session.config or {}).get('slug') or 'built-in'}] {persona} session {session_id} turn {session.turns} "
              f"({len(message)} chars in, {len(reply)} out, tools: {','.join(tools_used) or '-'}"
              f"{', streamed' if streaming else ''})")
         finish(200, {
@@ -563,7 +600,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             _log(f"engage turn failed: {exc.__class__.__name__}: {exc}")
             self._send_json(500, {"error": f"agent error ({exc.__class__.__name__})"})
             return
-        _log(f"[{result.get('agent') or 'built-in'}] engage {result.get('mode', 'reply')} ({len(result['reply'])} chars out, "
+        _log(f"[{_organisation_tag()}{result.get('agent') or 'built-in'}] engage {result.get('mode', 'reply')} ({len(result['reply'])} chars out, "
              f"tools: {','.join(result['tools_used']) or '-'}{', handover' if result['handover'] else ''})")
         self._send_json(200, result)
 
@@ -575,7 +612,11 @@ class ChatHandler(BaseHTTPRequestHandler):
         if len(parts) != 2 or parts[0] != "chat":
             self._send_json(405, {"error": "DELETE /chat/{session_id}"})
             return
-        dropped = STORE.drop(parts[1])
+        organisation = self._organisation()
+        if organisation is None:
+            return
+        with agent_context.organisation(organisation):
+            dropped = STORE.drop(parts[1])
         self._send_json(200 if dropped else 404,
                         {"ended": dropped, "session_id": parts[1]}
                         if dropped else {"error": f"no live session {parts[1]}"})

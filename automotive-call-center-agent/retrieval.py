@@ -25,6 +25,7 @@ import re
 import sys
 
 import agent_stores
+import organisations
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,10 +44,10 @@ _STOPWORDS = frozenset(
 
 
 def manuals_dir() -> Path:
+    """This organisation's manuals store (organisations.store_root)."""
     configured = os.environ.get("MANUALS_DIR", "").strip()
-    if configured:
-        return Path(configured)
-    return Path(__file__).resolve().parent / "manuals"
+    base = Path(configured) if configured else Path(__file__).resolve().parent / "manuals"
+    return organisations.store_root(base)
 
 
 def sources_dir() -> Path:
@@ -54,9 +55,8 @@ def sources_dir() -> Path:
     page, a "# title" / "Source: url" header first), searched the same way as
     manuals by search_knowledge."""
     configured = os.environ.get("SOURCES_DIR", "").strip()
-    if configured:
-        return Path(configured)
-    return Path(__file__).resolve().parent / "sources"
+    base = Path(configured) if configured else Path(__file__).resolve().parent / "sources"
+    return organisations.store_root(base)
 
 
 def _tokenize(text: str) -> list[str]:

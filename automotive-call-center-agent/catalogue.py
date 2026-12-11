@@ -32,6 +32,7 @@ Two rules are enforced here, at ingest, so no later code path can break them:
 
 from __future__ import annotations
 
+import contextvars
 import html
 import ipaddress
 import json
@@ -48,6 +49,8 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import requests
+
+import organisations
 
 MAX_FEED_BYTES = int(os.environ.get("CATALOGUE_MAX_FEED_BYTES", str(20 * 1024 * 1024)))
 MAX_ITEMS = int(os.environ.get("CATALOGUE_MAX_ITEMS", "20000"))
@@ -107,8 +110,11 @@ class CatalogueError(RuntimeError):
 
 
 def catalogues_dir() -> Path:
+    """This organisation's catalogue snapshots (organisations.store_root): catalogue
+    ids repeat between organisations."""
     configured = os.environ.get("CATALOGUES_DIR", "").strip()
-    return Path(configured) if configured else Path(__file__).resolve().parent / "catalogues"
+    base = Path(configured) if configured else Path(__file__).resolve().parent / "catalogues"
+    return organisations.store_root(base)
 
 
 # -- fetching ----------------------------------------------------------------
@@ -483,7 +489,10 @@ def sync_in_background(catalogue: dict) -> bool:
         finally:
             lock.unlink(missing_ok=True)
 
-    threading.Thread(target=run, name=f"catalogue-{catalogue.get('id')}", daemon=True).start()
+    # A thread starts with no request context: copy it, so the snapshot is written
+    # in the organisation that asked for it (catalogues_dir()).
+    context = contextvars.copy_context()
+    threading.Thread(target=context.run, args=(run,), name=f"catalogue-{catalogue.get('id')}", daemon=True).start()
     return True
 
 

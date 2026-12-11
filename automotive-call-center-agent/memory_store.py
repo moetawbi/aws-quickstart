@@ -31,6 +31,7 @@ from pathlib import Path
 from anthropic.lib.tools import BetaAbstractMemoryTool
 
 import agent_stores
+import organisations
 
 MAX_FILE_BYTES = int(os.environ.get("MEMORY_MAX_FILE_BYTES", "100000"))
 MAX_TOTAL_BYTES = int(os.environ.get("MEMORY_MAX_TOTAL_BYTES", "2000000"))
@@ -50,10 +51,10 @@ BRIEF_HEADING = ("[Memory - already opened for you at the start of this conversa
 
 
 def memory_dir() -> Path:
+    """This organisation's memory store (organisations.store_root)."""
     configured = os.environ.get("MEMORY_DIR", "").strip()
-    if configured:
-        return Path(configured)
-    return Path(__file__).resolve().parent / "memory"
+    base = Path(configured) if configured else Path(__file__).resolve().parent / "memory"
+    return organisations.store_root(base)
 
 
 class FileMemoryTool(BetaAbstractMemoryTool):
@@ -65,15 +66,16 @@ class FileMemoryTool(BetaAbstractMemoryTool):
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         # The shared notebook holds agents/<slug>/, the notebooks of agents
-        # with their own memory: never shown, read or written through it.
+        # with their own memory, and (the home organisation's) organisations/<id>/,
+        # the other organisations' notebooks: never shown, read or written through it.
         self.shared = self.root == memory_dir().resolve()
-        self._private = self.root / agent_stores.AGENTS_DIRNAME
+        self._private = [self.root / name for name in agent_stores.RESERVED_DIRNAMES]
 
     # -- the brief ----------------------------------------------------------------
 
     def _is_private(self, path: Path) -> bool:
-        """Inside another agent's own notebook (shared notebook only)."""
-        return self.shared and (path == self._private or self._private in path.parents)
+        """Inside another agent's or organisation's notebook (shared notebook only)."""
+        return self.shared and any(path == private or private in path.parents for private in self._private)
 
     def _brief_files(self) -> list[Path]:
         """The notebook's files, other agents' notebooks left out."""
@@ -125,7 +127,8 @@ class FileMemoryTool(BetaAbstractMemoryTool):
         return candidate
 
     def _usage(self) -> tuple[int, int]:
-        files = [p for p in self.root.rglob("*") if p.is_file()]
+        # Only this notebook's files count towards its limits.
+        files = [p for p in self.root.rglob("*") if p.is_file() and not self._is_private(p)]
         return len(files), sum(p.stat().st_size for p in files)
 
     def _write_allowed(self, target: Path, new_bytes: int) -> str | None:

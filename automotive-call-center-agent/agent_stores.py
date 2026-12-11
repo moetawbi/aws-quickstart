@@ -8,7 +8,11 @@ subdirectory for files only one agent should see:
     knowledge/agents/<slug>/       that agent's own
 
 Nothing moves on disk, so an install that predates agents keeps working and an
-agent with no folder of its own simply reads the shared set. Resolution is
+agent with no folder of its own simply reads the shared set.
+
+Other CRM organisations' stores live inside the home organisation's, under
+``organisations/<id>/`` (organisations.py), so a shared store reserves that
+folder name too: neither is ever shared content. Resolution is
 deliberately boring: a slug is slugified again here, so a path can never climb
 out of the store directory however it reached us.
 """
@@ -19,6 +23,9 @@ import re
 from pathlib import Path
 
 AGENTS_DIRNAME = "agents"
+ORGANISATIONS_DIRNAME = "organisations"
+# Folders a shared store never lists, serves or accepts uploads into.
+RESERVED_DIRNAMES = (AGENTS_DIRNAME, ORGANISATIONS_DIRNAME)
 
 _SAFE_SLUG = re.compile(r"[^a-z0-9-]+")
 

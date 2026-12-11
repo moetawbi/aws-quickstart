@@ -13,6 +13,9 @@ for the current turn in a ContextVar, set by whichever channel is driving:
   account-scoped tools do not have to ask the model to repeat it.
 - ``agent_slug`` - which configured agent is answering, so stores resolve to
   that agent's own knowledge, manuals and memory rather than the shared set.
+- ``organisation`` - which CRM organisation the request is for (organisations.py).
+  Set for the whole request by the chat and admin APIs, around everything
+  else here; unset means the home organisation.
 
 The chat API sets these per turn; agent.py and trengo_worker.py leave them
 unset, so every real customer channel stays customer-scoped by default.
@@ -35,6 +38,9 @@ _agent_slug: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 _agent_config: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "agent_config", default=None
 )
+_organisation: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "organisation", default=None
+)
 # {"ticket_id": str, "dry_run": bool, "handed_over": str | None, "note": str}
 # - a mutable dict, so a tool can record the handover for the worker (or the
 # chat API's rehearsal) to read after the turn.
@@ -45,6 +51,22 @@ _trengo: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
 
 def get_actor_grant() -> str | None:
     return _actor_grant.get()
+
+
+def get_organisation() -> int | None:
+    """The CRM organisation of this request, or None for the home one."""
+    return _organisation.get()
+
+
+@contextmanager
+def organisation(organisation_id: int | None):
+    """Scope one request to an organisation: stores, agent settings, sessions
+    and CRM calls follow it (organisations.py). Always resets."""
+    token = _organisation.set(organisation_id)
+    try:
+        yield
+    finally:
+        _organisation.reset(token)
 
 
 def get_customer_id() -> str | None:

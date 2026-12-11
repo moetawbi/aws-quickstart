@@ -25,6 +25,7 @@ import os
 import sys
 
 import agent_stores
+import organisations
 from pathlib import Path
 
 SUPPORTED_TEXT = {".md", ".txt", ".csv", ".json"}
@@ -39,10 +40,10 @@ TRUNCATION_MARKER = "\n[... truncated: file exceeds the knowledge size limit ...
 
 
 def knowledge_dir() -> Path:
+    """This organisation's knowledge store (organisations.store_root)."""
     configured = os.environ.get("KNOWLEDGE_DIR", "").strip()
-    if configured:
-        return Path(configured)
-    return Path(__file__).resolve().parent / "knowledge"
+    base = Path(configured) if configured else Path(__file__).resolve().parent / "knowledge"
+    return organisations.store_root(base)
 
 
 def _read_pdf(path: Path) -> str:
@@ -104,9 +105,9 @@ def _dir_signature(agent_slug: str | None = None) -> tuple:
     return agent_stores.signature(knowledge_dir(), agent_slug, SUPPORTED)
 
 
-# One cached rendering per agent (None = the shared set alone), each rebuilt
-# only when something that agent can see changes on disk.
-_cache: dict[str | None, tuple[tuple, str]] = {}
+# One cached rendering per organisation and agent (None = the shared set alone),
+# each rebuilt only when something that agent can see changes on disk.
+_cache: dict[tuple[int, str | None], tuple[tuple, str]] = {}
 
 
 def get_knowledge_text(agent_slug: str | None = None) -> str:
@@ -115,10 +116,11 @@ def get_knowledge_text(agent_slug: str | None = None) -> str:
     on the next new conversation without a restart."""
     key = agent_stores.safe_slug(agent_slug)
     signature = _dir_signature(key)
-    cached = _cache.get(key)
+    cache_key = (organisations.current(), key)
+    cached = _cache.get(cache_key)
     if cached is None or cached[0] != signature:
         cached = (signature, load_knowledge_text(key))
-        _cache[key] = cached
+        _cache[cache_key] = cached
     return cached[1]
 
 

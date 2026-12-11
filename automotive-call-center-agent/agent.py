@@ -30,6 +30,7 @@ import anthropic
 import agent_config
 import agent_stores
 import model_health
+import organisations
 from knowledge import get_knowledge_text
 import memory_store
 from memory_store import FileMemoryTool, ReadOnlyFileMemoryTool, memory_dir
@@ -37,7 +38,9 @@ from prompts import INTERNAL_SYSTEM_PROMPT, SYSTEM_PROMPT
 from tools import READ_ONLY_TOOLS, TOOLS, escalate_to_human
 
 # One shared memory store: what the agent learns in any conversation
-# (phone or Trengo) is available to every later conversation.
+# (phone or Trengo) is available to every later conversation. The home
+# organisation's; another organisation's shared notebook is made on first use
+# (memory_tool_for).
 MEMORY = FileMemoryTool()
 
 # The same directory, viewable but not writable - for internal staff chats.
@@ -163,9 +166,10 @@ def _is_memory_tool(tool) -> bool:
     return isinstance(tool, FileMemoryTool)  # ReadOnlyFileMemoryTool included
 
 
-# One memory tool per (agent, read-only) pair, so every conversation with the
-# same agent shares one lock on that agent's notebook.
-_memory_tools: dict[tuple[str | None, bool], FileMemoryTool] = {}
+# One memory tool per (organisation, agent, read-only), so every conversation
+# with the same agent shares one lock on that agent's notebook. Agent slugs
+# repeat between organisations; agent None = that organisation's shared notebook.
+_memory_tools: dict[tuple[int, str | None, bool], FileMemoryTool] = {}
 _memory_tools_lock = threading.Lock()
 
 
@@ -181,14 +185,15 @@ def memory_tool_for(config: dict | None, read_only: bool) -> FileMemoryTool:
     slug = agent_stores.safe_slug((config or {}).get("slug"))
     own = (config or {}).get("memory_scope") == "own" and slug is not None
 
-    if not own:
+    if not own and organisations.is_home():
         return READ_ONLY_MEMORY if read_only else MEMORY
 
-    key = (slug, read_only)
+    # memory_dir() is the request's organisation's (organisations.store_root).
+    key = (organisations.current(), slug if own else None, read_only)
     with _memory_tools_lock:
         tool = _memory_tools.get(key)
         if tool is None:
-            root = agent_stores.agent_dir(memory_dir(), slug)
+            root = agent_stores.agent_dir(memory_dir(), slug) if own else memory_dir()
             tool = ReadOnlyFileMemoryTool(root) if read_only else FileMemoryTool(root)
             _memory_tools[key] = tool
         return tool

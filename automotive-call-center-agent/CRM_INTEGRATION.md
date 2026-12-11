@@ -235,6 +235,30 @@ count drops. View a memory file and see the agent's notes.
 
 ---
 
+## Organisations (CRM step O1, 2026-12-11)
+
+The CRM became several organisations, each with its own database and address
+(ANB = organisation 1 at `crm.anbholding.com`). One runtime serves them all:
+
+- **Every request from the CRM names its organisation** in `X-Organisation`
+  (chat, Engage turns, the Admin API, the Trengo ring). No header = the home
+  organisation (`CRM_HOME_ORGANISATION`, 1), as before.
+- **Calls back into the CRM** go to the home organisation at `CRM_API_BASE_URL`,
+  and to any other at the address `GET {CRM_API_BASE_URL}/organisations` lists
+  (`{"organisations": [{"id", "api_base_url"}]}`, answered on the operator's
+  address only), never at one a request supplies. An organisation the CRM
+  doesn't list is refused: 404 from the chat and Admin APIs, an error from a tool.
+- **Stores** keep the home organisation's files where they were; another's are
+  in `<store>/organisations/<id>/` (same layout inside). The home store never
+  lists, serves or accepts uploads into `organisations/`; its shared memory
+  notebook hides it. Agent settings, knowledge text, memory notebooks, catalogue
+  snapshots and chat sessions are kept per organisation (slugs and ids repeat).
+- **Trengo** is ANB's: the webhook refuses a ring naming another organisation.
+- An insurance actor grant names the organisation that issued it; the CRM
+  ignores it anywhere else (customer scope).
+
+Checks: `organisation_checks.py`.
+
 ## Part C — Engage journeys ("Assign to AI agent")
 
 The CRM's Engage inbox lets a journey hand a conversation to an agent. Each

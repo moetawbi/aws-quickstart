@@ -25,10 +25,11 @@ import agent_context
 import catalogue
 import retrieval
 import trengo
-from crm import LEAD_TYPES, get_crm
+from crm import LEAD_TYPES, CurrentCRM
 
-# CRM backend: RestCRM when CRM_API_BASE_URL is set, MockCRM otherwise.
-CRM = get_crm()
+# CRM backend: RestCRM when CRM_API_BASE_URL is set, MockCRM otherwise - the
+# client of the request's organisation (crm.CurrentCRM).
+CRM = CurrentCRM()
 
 
 def _json(payload) -> str:

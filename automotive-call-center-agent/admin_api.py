@@ -40,11 +40,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
+import agent_context
 import agent_stores
 import catalogue
 import knowledge
 import memory_store
 import model_health
+import organisations
 import retrieval
 
 BIND = os.environ.get("ADMIN_API_BIND", "127.0.0.1")
@@ -84,12 +86,14 @@ def resolve_in_store(store: dict, rel_path: str) -> Path | None:
 
     In a shared store the ``agents/`` folder is reserved for per-agent files,
     which are only reachable with ``?agent=<slug>`` - so a shared upload can
-    never land in, or overwrite, an agent's private folder."""
+    never land in, or overwrite, an agent's private folder. ``organisations/``
+    is reserved the same way: other organisations' stores live there and are
+    reached only with their ``X-Organisation`` header."""
     root = store["dir"].resolve()
     cleaned = rel_path.strip("/")
     if not cleaned or cleaned.count("/") > 1:
         return None
-    if store.get("shared") and cleaned.split("/")[0] == agent_stores.AGENTS_DIRNAME:
+    if store.get("shared") and cleaned.split("/")[0] in agent_stores.RESERVED_DIRNAMES:
         return None
     candidate = (root / cleaned).resolve()
     if candidate == root or (root not in candidate.parents):
@@ -139,6 +143,18 @@ class AdminHandler(BaseHTTPRequestHandler):
             supplied = auth[len("Bearer "):]
         return bool(self.server.token) and hmac.compare_digest(supplied, self.server.token)
 
+    def _in_organisation(self, handle) -> None:
+        """Run an authorised request inside the organisation the CRM named
+        (X-Organisation): every store path, catalogue snapshot and index is
+        that organisation's (organisations.store_root)."""
+        try:
+            organisation = organisations.from_header(self.headers.get(organisations.HEADER))
+        except organisations.OrganisationError as exc:
+            self._send_json(exc.status, {"error": str(exc)})
+            return
+        with agent_context.organisation(organisation):
+            handle()
+
     def _route(self):
         """-> (store_name, store, rel_path) or None after responding."""
         parts = self.path.split("?")[0].strip("/").split("/")
@@ -178,11 +194,11 @@ class AdminHandler(BaseHTTPRequestHandler):
     def _list_store(name: str, store: dict) -> dict:
         root = store["dir"]
         files = []
-        reserved = root / agent_stores.AGENTS_DIRNAME if store.get("shared", True) else None
+        reserved = [root / name for name in agent_stores.RESERVED_DIRNAMES] if store.get("shared", True) else []
         if root.is_dir():
             for path in sorted(root.rglob("*")):
-                if reserved is not None and (path == reserved or reserved in path.parents):
-                    continue  # other agents' private files are not shared content
+                if any(path == folder or folder in path.parents for folder in reserved):
+                    continue  # other agents' and organisations' files are not shared content
                 if path.is_file():
                     stat = path.stat()
                     files.append({
@@ -216,6 +232,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "trengo_configured": bool(os.environ.get("TRENGO_API_KEY")),
             },
             "agent_slug": slug,
+            "organisation": organisations.current(),
             "stores": overview,
             "manual_index": {"chunks": len(index.chunks),
                              "sources": sorted({c.source for c in index.chunks})},
@@ -231,6 +248,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._send_json(401, {"error": "bad or missing admin token"})
             return
+        self._in_organisation(self._get)
+
+    def _get(self):
         if self._catalogue_parts() is not None:
             self._catalogue_get()
             return
@@ -255,6 +275,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._send_json(401, {"error": "bad or missing admin token"})
             return
+        self._in_organisation(self._put)
+
+    def _put(self):
         routed = self._route()
         if routed is None:
             return
@@ -287,6 +310,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._send_json(401, {"error": "bad or missing admin token"})
             return
+        self._in_organisation(self._delete)
+
+    def _delete(self):
         parts = self._catalogue_parts()
         if parts is not None:
             if len(parts) != 1:
@@ -347,6 +373,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._send_json(401, {"error": "bad or missing admin token"})
             return
+        self._in_organisation(self._post)
+
+    def _post(self):
         parts = self._catalogue_parts()
         if parts is None:
             self._send_json(404, {"error": "POST is only used for /admin/catalogue/..."})

@@ -55,6 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import model_health
+import organisations
 import trengo
 from trengo_worker import TrengoWorker
 
@@ -220,6 +221,12 @@ class WebhookHandler(BaseHTTPRequestHandler):
             return
         if not self._authorized(url):
             self._respond(401, {"error": "bad or missing token"})
+            return
+        # Trengo is the home organisation's (ANB's); the worker reads and writes
+        # its CRM only. A ring for any other organisation is refused.
+        named = str(self.headers.get(organisations.HEADER) or "").strip()
+        if named and named != str(organisations.home()):
+            self._respond(400, {"error": f"Trengo drafts are only for organisation {organisations.home()}."})
             return
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > MAX_BODY_BYTES:
