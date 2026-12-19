@@ -150,6 +150,19 @@ Besides the prompt, tools and rules, an agent's config carries:
   as the item's `price`, and nothing else money-related. A change of that
   flag makes the snapshot stale (read again); until then a copy with prices
   is served without them.
+- `more_answers` (2026-12-19, the knowledge base): the company's approved
+  answers that didn't fit in `system_prompt` (the CRM writes them whole up to
+  about 20,000 characters, then says how many more there are), each
+  `{id, title, text}`. With any, the agent gets `search_answers`
+  (`knowledge_answers.py`: BM25 over title and texts, Arabic folded the same
+  way as the CRM's `AnswerSearch`) whatever its `tools` list says: the
+  knowledge base is every agent's, not a skill.
+- `approved_answers_only` (2026-12-19): the agent answers questions about the
+  business only from approved answers. The runtime leaves out its knowledge
+  files, `search_knowledge` and `search_service_manuals`, and its memory (no
+  memory tool, no memory brief); the CRM adds the matching instruction to
+  `system_prompt`. Tools for the customer's own records and the catalogue
+  stay. Checks: `knowledge_answers_checks.py`.
 
 ### Handover (not a CRM endpoint)
 

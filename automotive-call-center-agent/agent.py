@@ -29,13 +29,14 @@ import anthropic
 
 import agent_config
 import agent_stores
+import knowledge_answers
 import model_health
 import organisations
 from knowledge import get_knowledge_text
 import memory_store
 from memory_store import FileMemoryTool, ReadOnlyFileMemoryTool, memory_dir
 from prompts import INTERNAL_SYSTEM_PROMPT, SYSTEM_PROMPT
-from tools import READ_ONLY_TOOLS, TOOLS, escalate_to_human
+from tools import READ_ONLY_TOOLS, TOOLS, escalate_to_human, search_answers
 
 # One shared memory store: what the agent learns in any conversation
 # (phone or Trengo) is available to every later conversation. The home
@@ -154,7 +155,8 @@ def build_system_blocks(persona: str = PERSONA_CUSTOMER, config: dict | None = N
     rules = rules_block(config, persona, channel)
     if rules:
         blocks.append({"type": "text", "text": rules})
-    knowledge = get_knowledge_text((config or {}).get("slug"))
+    # "Approved answers only": the knowledge files never reach the agent.
+    knowledge = None if knowledge_answers.approved_only(config) else get_knowledge_text((config or {}).get("slug"))
     if knowledge:
         blocks.append({"type": "text", "text": knowledge})
     blocks[-1]["cache_control"] = {"type": "ephemeral"}
@@ -164,6 +166,12 @@ def build_system_blocks(persona: str = PERSONA_CUSTOMER, config: dict | None = N
 def _is_memory_tool(tool) -> bool:
     """The memory tool is part of the runtime, not a CRM-granted capability."""
     return isinstance(tool, FileMemoryTool)  # ReadOnlyFileMemoryTool included
+
+
+def _is_runtime_tool(tool) -> bool:
+    """Tools no CRM skill grants: the memory, and the approved answers' search
+    (the knowledge base is every agent's, not a skill)."""
+    return _is_memory_tool(tool) or getattr(tool, "name", None) == "search_answers"
 
 
 # One memory tool per (organisation, agent, read-only), so every conversation
@@ -247,12 +255,22 @@ class CallCenterAgent:
         self.effort = (config or {}).get("effort") or EFFORT
         # Read-only surface: no booking, cancelling, lead creation or
         # escalation, and memory can be viewed but never edited.
-        memory = memory_tool_for(config, read_only)
+        # "Approved answers only" (the CRM's switch, Step D1): no memory
+        # notes, no knowledge files (build_system_blocks), no sources or
+        # manuals - the business's questions are answered from approved
+        # answers alone.
+        strict = knowledge_answers.approved_only(config)
+        memory = None if strict else memory_tool_for(config, read_only)
         self.memory = memory
         tools = list(READ_ONLY_TOOLS if read_only else TOOLS)
         if read_only and handover_rehearsal and persona == PERSONA_CUSTOMER:
             tools.append(escalate_to_human)
-        self.tools = [*tools, memory]
+        if strict:
+            tools = [tool for tool in tools if getattr(tool, "name", None) not in knowledge_answers.STRICT_TOOLS_OFF]
+        # The approved answers that didn't fit in the prompt.
+        if knowledge_answers.more_answers(config):
+            tools.append(search_answers)
+        self.tools = [*tools, *([memory] if memory else [])]
 
         # An agent config may narrow the surface further. `tools` absent/null
         # means "not configured" and keeps the full surface; a list - even an
@@ -265,7 +283,7 @@ class CallCenterAgent:
             allowed = set(allowed)
             self.tools = [
                 tool for tool in self.tools
-                if getattr(tool, "name", None) in allowed or _is_memory_tool(tool)
+                if getattr(tool, "name", None) in allowed or _is_runtime_tool(tool)
             ]
 
     def send(self, user_input: str, on_progress=None) -> str:
@@ -308,7 +326,7 @@ class CallCenterAgent:
         in front of it: the persona tells the agent to check its memory at the
         start, and viewing it cost one or two model calls each time (two of a
         Trengo draft's three or four, on 2026-12-09, for an empty notebook)."""
-        if not memory_store.BRIEF_ENABLED or not isinstance(user_input, str):
+        if not memory_store.BRIEF_ENABLED or self.memory is None or not isinstance(user_input, str):
             return user_input
         try:
             brief = self.memory.brief()

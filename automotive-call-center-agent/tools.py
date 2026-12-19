@@ -23,6 +23,7 @@ from anthropic import beta_tool
 
 import agent_context
 import catalogue
+import knowledge_answers
 import retrieval
 import trengo
 from crm import LEAD_TYPES, CurrentCRM
@@ -289,6 +290,33 @@ def search_knowledge(query: str, max_results: int = 4) -> str:
     ]
     if not results:
         return _json({"results": [], "note": "Nothing in the knowledge sources matched this query."})
+    return _json({"results": results})
+
+
+@beta_tool
+def search_answers(query: str, max_results: int = 4) -> str:
+    """Search the business's other approved answers: the knowledge base's
+    answers that did not fit in your instructions (the "Quick answers" there
+    are only part of them). Use it before you say you don't know something
+    about the business - what it offers, programmes, schedules, places,
+    policies, offers.
+
+    Returns the matching answers with their titles. They are approved: quote
+    them as they are. If nothing relevant comes back, don't guess - say a
+    colleague will confirm.
+
+    Args:
+        query: What the customer asked, in their words or yours, e.g.
+            "trial session for a 6 year old" or "حجز حصة تجريبية".
+        max_results: How many answers to return (1-8, default 4).
+    """
+    config = agent_context.get_agent_config()
+    if not knowledge_answers.more_answers(config):
+        return _json({"results": [], "note": "There are no more approved answers than those in your instructions."})
+    results = knowledge_answers.search(config, query, k=max(1, min(max_results, 8)))
+    if not results:
+        return _json({"results": [], "note": "No approved answer matches this. Don't answer from general "
+                                             "knowledge: say a colleague will confirm."})
     return _json({"results": results})
 
 
