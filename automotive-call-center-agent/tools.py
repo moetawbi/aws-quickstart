@@ -22,6 +22,7 @@ import json
 from anthropic import beta_tool
 
 import agent_context
+import handover_summary
 import catalogue
 import knowledge_answers
 import retrieval
@@ -126,6 +127,19 @@ def escalate_to_human(reason: str, priority: str = "normal", customer_id: str = 
     if not reason.strip():
         return _json({"error": "Write the reason for the colleague taking over."})
 
+    # An agent whose CRM config asks for a structured summary (Valencia's academy
+    # agent) writes the reason as its lines, every one filled.
+    summary_fields = handover_summary.fields(agent_context.get_agent_config())
+    summary: list[dict] = []
+    if summary_fields:
+        summary, missing = handover_summary.parse(reason, summary_fields)
+        if missing:
+            return _json({"error": "Write the reason as the handover summary, one line each, in this order: "
+                                   + handover_summary.template(summary_fields)
+                                   + ". Missing: " + ", ".join(missing)
+                                   + '. Write "not given" for anything you don\'t know.'})
+        reason = handover_summary.note_text(summary)
+
     ticket_id = agent_context.get_trengo_ticket_id()
     if not ticket_id:
         return _json({"error": "There is no live Trengo conversation to hand over here. Give the "
@@ -153,7 +167,7 @@ def escalate_to_human(reason: str, priority: str = "normal", customer_id: str = 
     if isinstance(result, dict) and "error" in result:
         return _json(result)
 
-    agent_context.mark_handed_over(team, note)
+    agent_context.mark_handed_over(team, note, summary)
     # The colleague reads the note as what the customer was told, so the
     # last reply must carry anything the note says was advised.
     return _json({"handed_over": True, "team": team,

@@ -163,6 +163,17 @@ Besides the prompt, tools and rules, an agent's config carries:
   memory tool, no memory brief); the CRM adds the matching instruction to
   `system_prompt`. Tools for the customer's own records and the catalogue
   stay. Checks: `knowledge_answers_checks.py`.
+- `handover_summary` (2026-12-19, Step D5; null for ANB's agents): the lines a
+  handover must be written as, `[{key, label, hint}]` (Valencia's academy:
+  Parent, Child, Asked, Answered, Still open, Next step). `escalate_to_human`
+  refuses a reason without every line (saying which are missing), rewrites the
+  note in that order and returns the fields as `handover.summary`
+  (`[{key, label, value}]`) from `/engage/turn` and `/chat`
+  (`handover_summary.py`). The CRM's rules tell the agent the lines.
+- `drafts_only` (2026-12-19): the agent writes drafts and never answers a
+  customer itself; `/engage/turn` answers 403 for a journey reply (mode
+  `reply`) and still writes drafts. The CRM refuses first; Trengo deployments
+  of such an agent come with mode `assist`. Checks: `handover_summary_checks.py`.
 
 ### Handover (not a CRM endpoint)
 

@@ -105,12 +105,14 @@ def engage_team() -> str | None:
     return (ticket or {}).get("engage_team") or None
 
 
-def mark_handed_over(team: str, note: str = "") -> None:
-    """Called by escalate_to_human once the ticket is re-assigned."""
+def mark_handed_over(team: str, note: str = "", summary: list | None = None) -> None:
+    """Called by escalate_to_human once the ticket is re-assigned. ``summary``
+    is the structured handover summary, when the agent's config asks for one."""
     ticket = _trengo.get()
     if ticket is not None:
         ticket["handed_over"] = team
         ticket["note"] = note
+        ticket["summary"] = list(summary or [])
 
 
 def handed_over() -> str | None:
@@ -123,6 +125,12 @@ def handover_note() -> str:
     """The note the handover left for the team ("" when there was none)."""
     ticket = _trengo.get()
     return (ticket or {}).get("note") or ""
+
+
+def handover_summary() -> list[dict]:
+    """The handover's structured summary, [{key, label, value}] ([] when none)."""
+    ticket = _trengo.get()
+    return list((ticket or {}).get("summary") or [])
 
 
 def set_customer_id(customer_id: str | None) -> None:

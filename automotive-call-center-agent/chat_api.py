@@ -277,6 +277,10 @@ def engage_turn(payload: dict, agent_factory=CallCenterAgent) -> dict:
 
     slug = str(payload.get("agent") or "").strip() or None
     config = agent_config.fetch_or_none(slug) if agent_config.available() else None
+    if not draft and (config or {}).get("drafts_only"):
+        # "Drafts only" (Step D5): the agent writes Inbox drafts and never answers a
+        # customer itself. The CRM checks first; this holds even if it didn't.
+        raise PermissionError("this agent writes drafts only: it can't answer a customer itself")
     channel = CHANNEL_EMAIL if str(payload.get("channel") or "").lower() == "email" else CHANNEL_MESSAGING
     may_create_leads = bool(payload.get("may_create_leads")) and not draft
     agent = agent_factory(persona=PERSONA_CUSTOMER, read_only=not may_create_leads, config=config,
@@ -328,10 +332,11 @@ def engage_turn(payload: dict, agent_factory=CallCenterAgent) -> dict:
         tools_used = ChatHandler._tools_used(getattr(agent, "messages", [])[before:])
         handed_to = agent_context.handed_over()
         note = agent_context.handover_note()
+        summary = agent_context.handover_summary()
 
     return {
         "reply": reply or "",
-        "handover": {"team": handed_to, "note": note} if handed_to else None,
+        "handover": {"team": handed_to, "note": note, "summary": summary} if handed_to else None,
         "tools_used": tools_used,
         "agent": (config or {}).get("slug") or slug,
         "mode": "draft" if draft else "reply",
@@ -544,7 +549,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                 reply = session.agent.send(turn, on_progress=on_progress) if on_progress else session.agent.send(turn)
                 tools_used = self._tools_used(session.agent.messages[before:])
                 handed_to = agent_context.handed_over()
-                handed_over = {"team": handed_to, "note": agent_context.handover_note()} if handed_to else None
+                handed_over = {"team": handed_to, "note": agent_context.handover_note(),
+                               "summary": agent_context.handover_summary()} if handed_to else None
                 session.turns += 1
                 session.last_used = time.time()
         except anthropic.RateLimitError as exc:
@@ -584,6 +590,9 @@ class ChatHandler(BaseHTTPRequestHandler):
             return
         try:
             result = engage_turn(payload)
+        except PermissionError as exc:
+            self._send_json(403, {"error": str(exc)})
+            return
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
             return
